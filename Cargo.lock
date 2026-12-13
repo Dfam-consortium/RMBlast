@@ -59,6 +59,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
+name = "bpaf-format"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35b4ff203f261ed8279128818910ca422a998c895519e3f882a17a211d53bc3"
+dependencies = [
+ "rusted-zstd",
+]
+
+[[package]]
 name = "cc"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -247,6 +256,7 @@ name = "rmblastn"
 version = "3.1.0"
 dependencies = [
  "anyhow",
+ "bpaf-format",
  "clap",
  "rayon",
  "rmblast-lib",
@@ -258,6 +268,12 @@ version = "3.1.0"
 dependencies = [
  "cc",
 ]
+
+[[package]]
+name = "rusted-zstd"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19318484b9a84e0f0d6a118c3efd15c2ee796cda283a875bcecf2dc2f9eb0b4f"
 
 [[package]]
 name = "shlex"

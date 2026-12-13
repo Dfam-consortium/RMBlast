@@ -3,6 +3,8 @@
 //! Nucleotide BLAST with custom substitution matrices, a FASTA or UCSC 2bit
 //! database, and RepeatMasker-specific output fields.
 
+mod bpaf_out;
+
 use std::collections::HashSet;
 use std::io::{BufRead, BufWriter, Write};
 
@@ -201,10 +203,16 @@ struct Args {
     /// Output format: 0 = pairwise (the default, as in NCBI), or "6 <fields>"
     /// = tabular with these fields: score perc_sub perc_query_gap perc_db_gap
     /// qseqid qstart qend qlen sstrand sseqid sstart send slen kdiv cpg_kdiv
-    /// transi transv cpg_sites qseq sseq evalue bitscore.  Other formats, a
-    /// bare 6 and other field names are refused.
+    /// transi transv cpg_sites qseq sseq evalue bitscore pident length nident
+    /// mismatch gaps gapopen btop; or "bpaf" = BPAF version 1 (binary), written
+    /// to the file given by --out.  Other formats, a bare 6 and other field
+    /// names are refused.
     #[arg(long, default_value = "0")]
     outfmt: String,
+
+    /// Output file (default: standard output).  Required for -outfmt bpaf.
+    #[arg(long)]
+    out: Option<String>,
 
     /// Masklevel: drop an HSP if >N% of its query span is covered by a better HSP.
     ///
@@ -374,12 +382,17 @@ enum OutputFormat {
     Pairwise,
     /// Tab-separated tabular output (outfmt 6) with the given field list.
     Tabular(Vec<OutField>),
+    /// BPAF version 1, written to --out.
+    Bpaf,
 }
 
 fn parse_output_format(s: &str) -> Result<OutputFormat> {
     let trimmed = s.trim();
     if trimmed == "0" {
         return Ok(OutputFormat::Pairwise);
+    }
+    if trimmed == "bpaf" {
+        return Ok(OutputFormat::Bpaf);
     }
     if trimmed.split_whitespace().next() == Some("0") {
         anyhow::bail!("--outfmt '{}': format 0 (pairwise) takes no fields", s);
@@ -565,6 +578,15 @@ fn main() -> Result<()> {
     };
 
     let output_format = parse_output_format(&args.outfmt)?;
+    if matches!(output_format, OutputFormat::Bpaf) {
+        if args.out.is_none() {
+            anyhow::bail!("-outfmt bpaf writes a binary file: give its name with -out FILE");
+        }
+        if args.query == "-" {
+            anyhow::bail!("-outfmt bpaf needs the query as a file, not standard input: \
+                           each query's length and MD5 are read from it");
+        }
+    }
 
     rayon::ThreadPoolBuilder::new()
         .num_threads(params.num_threads)
@@ -626,6 +648,8 @@ fn main() -> Result<()> {
     let stats_requested = match &output_format {
         OutputFormat::Tabular(fields) => outfmt_needs_stats(fields),
         OutputFormat::Pairwise => false,
+        // BPAF records carry the E-value and bit score when statistics exist.
+        OutputFormat::Bpaf => true,
     };
     let stats_mode = if args.ncbi_compat { ka_stats::StatsMode::NcbiCompat } else { ka_stats::StatsMode::Default };
     let reap_threshold: Option<f64> = if args.ncbi_compat {
@@ -726,8 +750,29 @@ fn main() -> Result<()> {
     };
     let query_reader = FastaReader::new(std::io::BufReader::new(query_reader));
 
-    let stdout = std::io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
+    // Text output goes to --out or standard output.  BPAF goes to its own
+    // writer and leaves `out` unused.
+    let mut bpaf = match output_format {
+        OutputFormat::Bpaf => {
+            let path = args.out.as_deref().expect("checked with the output format");
+            let parameters = format!(
+                "matrix={} gapopen={} gapextend={} word_size={} xdrop_ungap={} xdrop_gap={} \
+                 xdrop_gap_final={} min_raw_gapped_score={} complexity_adjust={} dust={} \
+                 mask_level={} evalue={} ncbi_compat={}",
+                bpaf_out::basename(&args.matrix), args.gapopen, args.gapextend, args.word_size,
+                args.xdrop_ungap, args.xdrop_gap, args.xdrop_gap_final,
+                args.min_raw_gapped_score, args.complexity_adjust, params.dust, args.mask_level,
+                args.evalue.map_or("none".to_string(), |e| e.to_string()), args.ncbi_compat);
+            Some(bpaf_out::BpafOut::create(path, &args.query, &db_path, &args.matrix, &parameters)?)
+        }
+        _ => None,
+    };
+    let sink: Box<dyn Write> = match (&args.out, &bpaf) {
+        (Some(path), None) => Box::new(std::fs::File::create(path)
+            .with_context(|| format!("creating output file '{path}'"))?),
+        _ => Box::new(std::io::stdout().lock()),
+    };
+    let mut out = BufWriter::new(sink);
 
     // Print the pairwise program/db header once (before any query output).
     if matches!(output_format, OutputFormat::Pairwise) {
@@ -761,6 +806,13 @@ fn main() -> Result<()> {
                             ka_ctx.for_query(full_q_len as i32, total_db_letters as i64, n_db_seqs as i32)
                         });
                         write_all(&mut out, &results, fields, qstats.as_ref())?;
+                    }
+                    OutputFormat::Bpaf => {
+                        let qstats = ka_ctx.kbp_gap.is_valid().then(|| {
+                            ka_ctx.for_query(full_q_len as i32, total_db_letters as i64, n_db_seqs as i32)
+                        });
+                        bpaf.as_mut().expect("BPAF writer").write_query(
+                            &qrec.id, qrec.len(), &results, &db, qstats.as_ref())?;
                     }
                 }
             }
@@ -886,6 +938,13 @@ fn main() -> Result<()> {
                                 });
                                 write_all(&mut out, &results, fields, qstats.as_ref())?;
                             }
+                            OutputFormat::Bpaf => {
+                                let qstats = ka_ctx.kbp_gap.is_valid().then(|| {
+                                    ka_ctx.for_query(q.len() as i32, total_db_letters as i64, n_db_seqs as i32)
+                                });
+                                bpaf.as_mut().expect("BPAF writer").write_query(
+                                    &q.id, q.len(), &results, db, qstats.as_ref())?;
+                            }
                         }
                         k += 1;
                         *written.0.lock().unwrap_or_else(|e| e.into_inner()) = k;
@@ -934,6 +993,9 @@ fn main() -> Result<()> {
     }
 
     out.flush()?;
+    if let Some(b) = bpaf {
+        b.finish()?;
+    }
 
     diagnostics_report();
 
@@ -1807,5 +1869,16 @@ mod cli_tests {
             Some(direct.clone())
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn outfmt_bpaf_and_out_parse() {
+        assert!(matches!(super::parse_output_format(" bpaf ").unwrap(), super::OutputFormat::Bpaf));
+        assert!(super::parse_output_format("bpaf 6").is_err());
+        let a = Args::try_parse_from(normalize_arg_iter(
+            ["rmblastn", "-db", "d", "-query", "q", "-gapopen", "20", "-gapextend", "5",
+             "-outfmt", "bpaf", "-out", "x.bpaf"].map(std::ffi::OsString::from))).unwrap();
+        assert_eq!(a.out.as_deref(), Some("x.bpaf"));
+        assert_eq!(a.outfmt, "bpaf");
     }
 }

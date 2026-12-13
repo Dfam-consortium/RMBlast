@@ -16,6 +16,7 @@ rmblast-lib = { package = "rmblast-lib", path = "../rmblast-lib" }
 clap = { workspace = true }
 anyhow = { workspace = true }
 rayon = { workspace = true }
+bpaf-format = "1.0.0"
 
 [lints]
 workspace = true

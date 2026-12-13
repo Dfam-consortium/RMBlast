@@ -169,13 +169,29 @@ pub enum OutField {
     Evalue,
     /// Bit score (prints " 0.0" when statistics are unavailable).
     Bitscore,
+    /// Percent identity: identities / alignment length * 100, 3 decimals.
+    Pident,
+    /// Alignment length in columns, gaps included.
+    Length,
+    /// Number of identical columns.
+    Nident,
+    /// length - nident - gaps.
+    Mismatch,
+    /// Number of gap columns, in either row.
+    Gaps,
+    /// Number of gap openings (runs of gap columns), in either row.
+    GapOpen,
+    /// BLAST traceback operations: a run of identities as its length, a
+    /// mismatch or gap column as the query letter then the subject letter.
+    Btop,
 }
 
 /// The field names `-outfmt 6` accepts, in the order the help lists them.
 pub const OUT_FIELD_NAMES: &[&str] = &[
     "score", "perc_sub", "perc_query_gap", "perc_db_gap", "qseqid", "qstart", "qend",
     "qlen", "sstrand", "sseqid", "sstart", "send", "slen", "kdiv", "cpg_kdiv", "transi",
-    "transv", "cpg_sites", "qseq", "sseq", "evalue", "bitscore",
+    "transv", "cpg_sites", "qseq", "sseq", "evalue", "bitscore", "pident", "length",
+    "nident", "mismatch", "gaps", "gapopen", "btop",
 ];
 
 impl OutField {
@@ -203,6 +219,13 @@ impl OutField {
             "sseq"           => Some(Self::SSeq),
             "evalue"         => Some(Self::Evalue),
             "bitscore"       => Some(Self::Bitscore),
+            "pident"         => Some(Self::Pident),
+            "length"         => Some(Self::Length),
+            "nident"         => Some(Self::Nident),
+            "mismatch"       => Some(Self::Mismatch),
+            "gaps"           => Some(Self::Gaps),
+            "gapopen"        => Some(Self::GapOpen),
+            "btop"           => Some(Self::Btop),
             _                => None,
         }
     }
@@ -213,6 +236,78 @@ impl OutField {
 /// per-HSP E-value math from running when the output doesn't ask for them.
 pub fn outfmt_needs_stats(fields: &[OutField]) -> bool {
     fields.iter().any(|f| matches!(f, OutField::Evalue | OutField::Bitscore))
+}
+
+/// Column counts of one alignment, as NCBI's tabular output derives them
+/// (CBlastTabularInfo::SetFields, objtools/align_format/tabular.cpp) from the
+/// aligned rows it prints as qseq and sseq.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnCounts {
+    /// Columns, gaps included (CAlignFormatUtil::GetAlignLengths).
+    pub length: u32,
+    /// Columns whose two letters are equal, compared as printed, so N
+    /// against N is an identity.
+    pub nident: u32,
+    /// Gap columns, either row.
+    pub gaps: u32,
+    /// Gap segments: a maximal run of gap columns in one row.  A gap in one
+    /// row followed at once by a gap in the other is two openings.
+    pub gap_opens: u32,
+    /// The BTOP string (empty unless asked for).
+    pub btop: String,
+}
+
+impl ColumnCounts {
+    /// Count the columns of two aligned rows of IUPAC letters and '-'.
+    /// With `with_btop`, also build the BTOP string.
+    pub fn from_rows(q: &[u8], s: &[u8], with_btop: bool) -> Self {
+        let mut c = ColumnCounts::default();
+        // NCBI walks min(len) columns for identities and BTOP; the rows of a
+        // valid alignment are the same length.
+        let n = q.len().min(s.len());
+        c.length = n as u32;
+        let (mut q_gap, mut s_gap) = (false, false);
+        let mut run = 0u64;
+        for i in 0..n {
+            let (a, b) = (q[i], s[i]);
+            let (ag, bg) = (a == b'-', b == b'-');
+            if ag { c.gaps += 1; if !q_gap { c.gap_opens += 1; } }
+            if bg { c.gaps += 1; if !s_gap { c.gap_opens += 1; } }
+            q_gap = ag;
+            s_gap = bg;
+            if a == b {
+                c.nident += 1;
+                run += 1;
+            } else if with_btop {
+                if run > 0 {
+                    c.btop.push_str(&run.to_string());
+                    run = 0;
+                }
+                c.btop.push(a as char);
+                c.btop.push(b as char);
+            }
+        }
+        if with_btop && run > 0 {
+            c.btop.push_str(&run.to_string());
+        }
+        c
+    }
+
+    /// x_PrintPercentIdentical: (nident / length) * 100, in that order.
+    pub fn pident(&self) -> f64 {
+        if self.length > 0 { self.nident as f64 / self.length as f64 * 100.0 } else { 0.0 }
+    }
+
+    /// x_PrintMismatches: length - nident - gaps.
+    pub fn mismatches(&self) -> i64 {
+        self.length as i64 - self.nident as i64 - self.gaps as i64
+    }
+}
+
+fn needs_counts(fields: &[OutField]) -> bool {
+    fields.iter().any(|f| matches!(f,
+        OutField::Pident | OutField::Length | OutField::Nident | OutField::Mismatch
+        | OutField::Gaps | OutField::GapOpen | OutField::Btop))
 }
 
 /// Parse a tabular outfmt string, "6 score perc_sub ... qseq sseq", into its
@@ -314,6 +409,13 @@ pub fn write_tabular<W: Write>(
         Strand::Minus => "minus",
     };
 
+    let counts = needs_counts(fields).then(|| {
+        let q = blastna_to_iupac_aligned(&h.q_seq);
+        let s = blastna_to_iupac_aligned(&h.s_seq);
+        ColumnCounts::from_rows(&q, &s, fields.contains(&OutField::Btop))
+    });
+    let cnt = || counts.as_ref().expect("column counts computed for this field");
+
     let mut first = true;
     for field in fields {
         if !first { write!(w, "{}", delimiter)?; }
@@ -356,6 +458,13 @@ pub fn write_tabular<W: Write>(
                 let b = ka.map_or(0.0, |s| s.bit_score(h.score));
                 write!(w, "{}", format_bit_score(b))?;
             }
+            OutField::Pident   => write!(w, "{:.3}", cnt().pident())?,
+            OutField::Length   => write!(w, "{}", cnt().length)?,
+            OutField::Nident   => write!(w, "{}", cnt().nident)?,
+            OutField::Mismatch => write!(w, "{}", cnt().mismatches())?,
+            OutField::Gaps     => write!(w, "{}", cnt().gaps)?,
+            OutField::GapOpen  => write!(w, "{}", cnt().gap_opens)?,
+            OutField::Btop     => w.write_all(cnt().btop.as_bytes())?,
         }
     }
     writeln!(w)?;
@@ -790,5 +899,40 @@ mod tests {
         assert_eq!(format_bit_score(234.7), "234");
         assert_eq!(format_bit_score(12345.9), "12345");
         assert_eq!(format_bit_score(123456.0), "1.235e+05");
+    }
+
+    #[test]
+    fn column_counts_and_btop() {
+        // 5 identities, mismatch A/G, query gap, then a subject gap of 2
+        // right after it (two openings), N/N counted as identical, T/C.
+        let q = b"ACGTAA-CCNT";
+        let s = b"ACGTAGT--NC";
+        let c = ColumnCounts::from_rows(q, s, true);
+        assert_eq!(c.length, 11);
+        assert_eq!(c.nident, 6);
+        assert_eq!(c.gaps, 3);
+        assert_eq!(c.gap_opens, 2);
+        assert_eq!(c.mismatches(), 2);
+        assert_eq!(c.btop, "5AG-TC-C-1TC");
+        assert_eq!(format!("{:.3}", c.pident()), "54.545");
+    }
+
+    #[test]
+    fn btop_ends_with_run_and_handles_all_identical() {
+        assert_eq!(ColumnCounts::from_rows(b"ACGT", b"ACGT", true).btop, "4");
+        assert_eq!(ColumnCounts::from_rows(b"AC", b"GT", true).btop, "AGCT");
+        assert_eq!(ColumnCounts::from_rows(b"ACG", b"ACG", false).btop, "");
+        // Two gap runs in one row split by a column count separately.
+        let c = ColumnCounts::from_rows(b"A-C--G", b"ATCGGG", false);
+        assert_eq!((c.gaps, c.gap_opens), (3, 2));
+    }
+
+    #[test]
+    fn new_fields_parse() {
+        let f = parse_outfmt("6 qseqid pident length nident mismatch gaps gapopen btop").unwrap();
+        assert_eq!(f[1..], [OutField::Pident, OutField::Length, OutField::Nident,
+            OutField::Mismatch, OutField::Gaps, OutField::GapOpen, OutField::Btop]);
+        assert!(parse_outfmt("6 qseqid staxids").is_err());
+        assert!(parse_outfmt("6 qcovs").is_err());
     }
 }
