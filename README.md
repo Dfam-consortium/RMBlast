@@ -105,13 +105,38 @@ rmblastn --query genome.fa --db library.fa \
 | `--mask-level` | Defaults to `-1` (off), matching NCBI. RepeatMasker passes `80` explicitly; RepeatModeler does not pass it at all. |
 | `--min-raw-gapped-score` | A cutoff for the preliminary gapped stage, not a floor on the reported score. Traceback can score lower, and that lower score is what gets reported, as in NCBI. Post-filter if you need a hard floor. |
 | `--evalue` / `--ncbi-compat` | By default nothing is culled on E-value. NCBI 2.17.1 silently drops hits with E > 10 whenever the matrix is in its baked table, and `--ncbi-compat` reproduces that. Pass it for parity benchmarks. |
-| `--outfmt` | `0` for pairwise, or `6` followed by field names. Other formats (`7`, `10`, ...), a bare `6` (NCBI's default 12 columns) and field names not listed below are refused. |
+| `--outfmt` | `0` for pairwise, `6` followed by field names, or `bpaf` (see below). Other formats (`7`, `10`, ...), a bare `6` (NCBI's default 12 columns) and field names not listed below are refused. |
+| `--out` | Output file; standard output if not given. Required for `--outfmt bpaf`. |
 | `--mt-mode` | Which axis `--num-threads` splits on. See below. |
 
 Tabular fields: `score`, `perc_sub`, `perc_query_gap`, `perc_db_gap`, `qseqid`,
 `qstart`, `qend`, `qlen`, `sstrand`, `sseqid`, `sstart`, `send`, `slen`, `kdiv`,
 `cpg_kdiv`, `transi`, `transv`, `cpg_sites`, `qseq`, `sseq`, `evalue`,
-`bitscore`.
+`bitscore`, `pident`, `length`, `nident`, `mismatch`, `gaps`, `gapopen`, `btop`.
+
+### BPAF output
+
+`--outfmt bpaf --out hits.bpaf` writes the alignments as BPAF version 1, a
+compact binary format that stores each alignment as coordinates and a gap list
+(spec and tools: https://github.com/Dfam-consortium/bpaf-format). Version 1 is
+a draft, so the layout may still change. Each file holds:
+
+- one record per HSP, with the query as the BPAF query and the subject as the
+  target. A minus-strand hit sets `ORIENT_C`: the subject span is
+  reverse-complemented, as in NCBI's `sseq`.
+- the integer score, the matrix file name as the scoring system, and the
+  E-value and bit score when statistics are available (as for the `evalue`
+  column).
+- the CpG-adjusted Kimura divergence (`cpg_kdiv`), in hundredths of a percent.
+- the length and MD5 of every query and of every subject with a hit, so the
+  rows can be rebuilt from the original FASTA files and checked against them.
+  No sequence letters are stored.
+
+Records are sorted by query and query start, not in tabular order, so a reader
+can look up a region. The query must be a file, not standard input, because
+the digests are read from it before the search. The file is written with the
+[bpaf-format](https://crates.io/crates/bpaf-format) crate, whose Zstandard
+compression is pure Rust.
 
 NCBI's argument spellings work as-is, so `-word_size 7` is accepted alongside
 `--word-size 7`. Single-character flags cannot be bundled.

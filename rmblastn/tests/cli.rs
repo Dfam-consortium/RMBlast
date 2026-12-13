@@ -472,7 +472,8 @@ fn unsupported_outfmt_is_rejected() {
         ("6", "needs a field list"),
         ("7 score", "output format '7' is not supported"),
         ("10 score qseqid", "output format '10' is not supported"),
-        ("6 score pident qseqid", "unknown -outfmt field 'pident'"),
+        ("6 score staxids qseqid", "unknown -outfmt field 'staxids'"),
+        ("6 score qcovs", "unknown -outfmt field 'qcovs'"),
         ("6 std", "unknown -outfmt field 'std'"),
         ("0 score", "takes no fields"),
     ] {
@@ -625,4 +626,82 @@ fn mt_mode_1_panic_past_window_exits() {
 #[test]
 fn mt_mode_1_panic_within_window_exits() {
     mt_mode_1_panic_exits(3, 0);
+}
+
+/// -outfmt bpaf writes a BPAF version 1 file holding the same alignments as
+/// tabular output: coordinates, strand, score and rows rebuilt from the gap
+/// list.  It needs -out, and a query file rather than standard input.
+#[test]
+fn bpaf_output_matches_tabular() {
+    use bpaf_format::v1::Reader;
+    let (db, q, m) = (data("db.fa"), data("query.fa"), data("comparison.matrix"));
+    let dir = std::env::temp_dir().join(format!("rmblastn-bpaf-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("out.bpaf");
+    let base = ["--db", &db, "--query", &q, "--matrix", &m, "--gapopen", "20",
+                "--gapextend", "5", "--word-size", "14", "--mask-level", "80"];
+    let tab = rmblastn(&[&base[..], &["--outfmt",
+        "6 qseqid qstart qend sseqid sstart send score evalue qseq sseq"]].concat());
+    assert_eq!(tab.code, Some(0), "stderr:\n{}", tab.stderr);
+    let bp = rmblastn(&[&base[..], &["-outfmt", "bpaf", "-out", path.to_str().unwrap()]].concat());
+    assert_eq!(bp.code, Some(0), "stderr:\n{}", bp.stderr);
+    assert!(bp.stdout.is_empty());
+
+    let reader = Reader::from_path(&path).unwrap();
+    let mut got: Vec<String> = Vec::new();
+    for rec in reader.records() {
+        let r = rec.unwrap();
+        let (ss, se) = if r.orient_c { (r.target_end, r.target_start) }
+                       else { (r.target_start, r.target_end) };
+        got.push(format!("{}\t{}\t{}\t{}\t{}\t{}\t{}", r.query_id, r.query_start, r.query_end,
+            r.target_id, ss, se, r.score.unwrap()));
+        assert!(r.evalue.is_some() && r.bit_score.is_some() && r.div_pm.is_some());
+        assert_eq!(r.scoring_system.as_deref(), Some("comparison.matrix"));
+    }
+    let mut want: Vec<String> = tab.stdout.lines()
+        .map(|l| l.split('\t').take(7).collect::<Vec<_>>().join("\t")).collect();
+    assert!(want.len() > 10);
+    want.sort();
+    got.sort();
+    assert_eq!(got, want);
+    // every query, hits or not, with its length and MD5
+    assert!(reader.queries().all(|s| s.length.is_some() && s.md5.is_some()));
+    assert!(reader.targets().all(|s| s.length.is_some() && s.md5.is_some()));
+    assert_eq!(reader.sort_order(), bpaf_format::v1::SortOrder::Query);
+
+    let no_out = rmblastn(&[&base[..], &["--outfmt", "bpaf"]].concat());
+    assert_eq!(no_out.code, Some(1));
+    assert!(no_out.stderr.contains("-out FILE"), "{}", no_out.stderr);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The identity and gap columns.  Their values are checked against NCBI 2.17.1
+/// by the comparison suites; here only that each line is self-consistent (length = nident + mismatch + gaps, pident = nident/length).
+#[test]
+fn identity_columns_are_consistent() {
+    let (db, q, m) = (data("db.fa"), data("query.fa"), data("comparison.matrix"));
+    let r = rmblastn(&["--db", &db, "--query", &q, "--matrix", &m, "--gapopen", "20",
+                       "--gapextend", "5", "--word-size", "14",
+                       "--outfmt", "6 pident length nident mismatch gaps gapopen btop qseq sseq"]);
+    assert_eq!(r.code, Some(0), "stderr:\n{}", r.stderr);
+    assert!(r.stdout.lines().count() > 10);
+    for line in r.stdout.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let n = |i: usize| f[i].parse::<i64>().unwrap();
+        let (len, nid, mis, gaps, opens) = (n(1), n(2), n(3), n(4), n(5));
+        assert_eq!(len, f[7].len() as i64, "{line}");
+        assert_eq!(len, nid + mis + gaps, "{line}");
+        assert!(opens <= gaps && (gaps == 0) == (opens == 0), "{line}");
+        assert_eq!(f[0], format!("{:.3}", nid as f64 / len as f64 * 100.0), "{line}");
+        // BTOP: digits sum to nident, letter pairs to mismatch + gaps
+        let mut digits = 0i64; let mut run = String::new(); let mut letters = 0i64;
+        for c in f[6].chars() {
+            if c.is_ascii_digit() { run.push(c); } else {
+                if !run.is_empty() { digits += run.parse::<i64>().unwrap(); run.clear(); }
+                letters += 1;
+            }
+        }
+        if !run.is_empty() { digits += run.parse::<i64>().unwrap(); }
+        assert_eq!((digits, letters), (nid, 2 * (mis + gaps)), "{line}");
+    }
 }

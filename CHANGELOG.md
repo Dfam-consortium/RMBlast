@@ -3,7 +3,23 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## 3.1.0 - Unreleased
+## Unreleased
+
+### Added
+- Tabular fields `pident`, `length`, `nident`, `mismatch`, `gaps`, `gapopen`
+  and `btop`, computed as NCBI 2.17.1 computes them and checked byte for byte
+  against it. `qcovs`, `qcovhsp` and the taxonomy fields (`staxids` and the
+  rest) are still refused; a FASTA or 2bit database holds no taxonomy
+- `-outfmt bpaf -out FILE` writes BPAF version 1 (binary pairwise alignment
+  format, draft): one record per HSP with integer score, E-value and bit score
+  when statistics exist, and CpG-adjusted Kimura divergence. Each query, and
+  each subject with a hit, gets its length and MD5 from the input files. The
+  records are sorted by query, so region lookups work. Written with the
+  bpaf-format 1.0.0 crate from crates.io, which compresses with rusted-zstd,
+  a Rust Zstandard implementation; no C code is built
+- `-out FILE` for every output format (default: standard output), as in NCBI
+
+## 3.1.0 - 2026-11-18
 A minor release rather than 3.0.13: rmblast-lib drops public items that
 library users may have called (see Removed). For rmblastn itself, the
 breaking changes are refusals of input that used to give wrong or incomplete
