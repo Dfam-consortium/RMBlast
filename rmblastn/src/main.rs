@@ -286,6 +286,16 @@ struct Args {
     /// benchmarks and legacy pipelines.
     #[arg(long, alias = "ncbi_compat", action = clap::ArgAction::SetTrue)]
     ncbi_compat: bool,
+
+    /// With --complexity-adjust, E-values and bit scores are computed for the
+    /// complexity-adjusted score: K is multiplied by
+    /// (1 + lambda_gapped/lambda_ungapped)^(-3/2) * exp(lambda_gapped/2),
+    /// about 0.4 for the RepeatMasker matrices (E-values about 2.5x lower,
+    /// bit scores 1.2-1.4 higher).  This flag turns that off and reports the
+    /// statistics of the unadjusted score, as rmblastn <= 3.2.0 did.  It has
+    /// no effect without --complexity-adjust; --ncbi-compat implies it.
+    #[arg(long, alias = "no_complexity_adjust_stats", action = clap::ArgAction::SetTrue)]
+    no_complexity_adjust_stats: bool,
 }
 
 /// An integer option with a lower bound, e.g. `--word-size` (>= 4).
@@ -668,6 +678,10 @@ fn main() -> Result<()> {
         stats_requested || reap_threshold.is_some(),
         stats_mode,
     );
+    // Complexity-adjusted scores get a corrected K (rmblastn-rs extension, so
+    // never under --ncbi-compat).
+    let ca_stats = args.complexity_adjust && !args.ncbi_compat && !args.no_complexity_adjust_stats;
+    let ka_ctx = if ca_stats { ka_ctx.with_complexity_adjust_correction(&matrix) } else { ka_ctx };
     let reap_on = reap_threshold.is_some() && ka_ctx.reap_available();
     if stats_requested || reap_threshold.is_some() {
         eprintln!(
@@ -687,6 +701,15 @@ fn main() -> Result<()> {
                 "#   lambda={:.10} K={:.10} H={:.10}",
                 ka_ctx.kbp_gap.lambda, ka_ctx.kbp_gap.k, ka_ctx.kbp_gap.h
             );
+            if let Some(f) = ka_ctx.ca_k_factor {
+                eprintln!(
+                    "#   complexity-adjusted scores: K x {:.6} = {:.10} \
+                     (ungapped lambda {:.10}; --no-complexity-adjust-stats to disable)",
+                    f, ka_ctx.kbp_gap.k * f, matrix.lambda
+                );
+            } else if args.complexity_adjust {
+                eprintln!("#   complexity-adjusted scores: statistics are those of the unadjusted score");
+            }
         }
         match (reap_on, reap_threshold) {
             (true, Some(t)) => eprintln!("#   -evalue cutoff ACTIVE: threshold {}", t),

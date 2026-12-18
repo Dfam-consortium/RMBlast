@@ -44,6 +44,29 @@
 //! In both modes the ungapped seeding cutoff (`search::ka_cutoff`) keeps its
 //! own NCBI-verbatim table.
 //!
+//! ## Complexity-adjusted scores
+//!
+//! The gapped parameters describe the *unadjusted* alignment score.  With
+//! `-complexity_adjust` the reported score is lower by
+//! `N * D / lambda_ungapped` (minus a half-unit of rounding), where `N * D`
+//! is the relative entropy of the aligned query composition against the
+//! matrix background (see [`crate::search::complexity_adjust`]).  For random
+//! sequence `N * D` is Gamma(3/2, 1) distributed, so the number of chance
+//! hits at a given adjusted score is the unadjusted number times
+//!
+//! ```text
+//! (1 + lambda_gapped / lambda_ungapped)^(-3/2) * exp(lambda_gapped / 2)
+//! ```
+//!
+//! and lambda is unchanged ([`complexity_adjust_k_factor`]).  A context
+//! built with [`KaContext::with_complexity_adjust_correction`] multiplies K
+//! by that factor for the reported E-values and bit scores and for the
+//! `--evalue` reap.  The length adjustment keeps the unadjusted K.  The
+//! correction is an rmblastn-rs extension: callers must not apply it in
+//! `NcbiCompat` mode.  Derivation and simulations (40 matrices; two matrices
+//! at five gap costs; measured/predicted 0.93-1.04):
+//! `complexity_adjustment_statistics.md`.
+//!
 //! **Laziness:** the table/CLI/comment sources are cheap arithmetic.  The
 //! expensive ALP fit is gated by `allow_alp`, which callers set from
 //! [`crate::output::outfmt_needs_stats`] OR an explicit `--evalue` — so the
@@ -121,7 +144,24 @@ pub struct KaContext {
     /// for this invocation, so nothing is culled.
     reap: Option<StatsRecipe>,
     /// The gapped Karlin block the reporting recipe resolves to (for logging).
+    /// Always the unadjusted-score block, whether or not `ca_k_factor` is set.
     pub kbp_gap: rmstats::KarlinBlk,
+    /// Multiplier on K for complexity-adjusted scores (see module docs);
+    /// `None` = statistics are those of the unadjusted score.
+    pub ca_k_factor: Option<f64>,
+}
+
+/// Factor by which complexity adjustment multiplies the expected number of
+/// chance hits at a given score (equivalently, the multiplier on K), or
+/// `None` when either lambda is unusable.  See the module docs.
+pub fn complexity_adjust_k_factor(lambda_gapped: f64, lambda_ungapped: f64) -> Option<f64> {
+    if !(lambda_gapped > 0.0 && lambda_ungapped > 0.0)
+        || !lambda_gapped.is_finite()
+        || !lambda_ungapped.is_finite()
+    {
+        return None;
+    }
+    Some((1.0 + lambda_gapped / lambda_ungapped).powf(-1.5) * (lambda_gapped / 2.0).exp())
 }
 
 /// Basename of the -matrix argument, matching the normalization used by
@@ -183,6 +223,7 @@ pub fn resolve(
             report,
             reap,
             kbp_gap,
+            ca_k_factor: None,
         }
     };
 
@@ -321,8 +362,40 @@ fn kbp_for_recipe(
 }
 
 impl KaContext {
+    /// Make the reported and reap statistics those of the complexity-adjusted
+    /// score: K is multiplied by [`complexity_adjust_k_factor`], using the
+    /// matrix's ungapped lambda (the same value the adjustment divides by).
+    /// A no-op when there are no statistics or the factor is undefined.
+    pub fn with_complexity_adjust_correction(mut self, matrix: &ScoreMatrix) -> Self {
+        self.ca_k_factor = if self.kbp_gap.is_valid() {
+            complexity_adjust_k_factor(self.kbp_gap.lambda, matrix.lambda)
+        } else {
+            None
+        };
+        self
+    }
+
     /// Build the per-query stats for a recipe: pure math, safe on any thread.
     fn stats_for_recipe(
+        &self,
+        recipe: &StatsRecipe,
+        query_length: i32,
+        db_length: i64,
+        db_num_seqs: i32,
+    ) -> RmStats {
+        let mut stats = self.unadjusted_stats_for_recipe(recipe, query_length, db_length, db_num_seqs);
+        // The effective search space above was computed with the unadjusted K;
+        // only the K that converts a score to an E-value / bit score changes.
+        if let Some(f) = self.ca_k_factor {
+            if stats.has_stats() {
+                stats.kbp_gap.k *= f;
+                stats.kbp_gap.log_k = stats.kbp_gap.k.ln();
+            }
+        }
+        stats
+    }
+
+    fn unadjusted_stats_for_recipe(
         &self,
         recipe: &StatsRecipe,
         query_length: i32,
@@ -420,6 +493,39 @@ G  -6 -15  10 -15  -1
 T -17  -6 -15   9  -1
 N  -1  -1  -1  -1  -1
 ";
+
+    #[test]
+    fn complexity_adjust_factor_formula() {
+        // 25p41g @22/5: gapped 0.10307, ungapped 0.12343 -> 0.423 (simulated 0.40-0.42).
+        let f = complexity_adjust_k_factor(0.1030661339, 0.12343).unwrap();
+        assert!((f - 0.4226).abs() < 2e-3, "factor {f}");
+        // gapped == ungapped: 2^-1.5 times the rounding term.
+        let f = complexity_adjust_k_factor(0.1, 0.1).unwrap();
+        assert!((f - 0.5f64.powf(1.5) * (0.05f64).exp()).abs() < 1e-12);
+        assert!(complexity_adjust_k_factor(-1.0, 0.1).is_none());
+        assert!(complexity_adjust_k_factor(0.1, 0.0).is_none());
+    }
+
+    #[test]
+    fn complexity_adjust_correction_scales_k_only() {
+        let m = ScoreMatrix::from_reader("t", Cursor::new(COMPARISON_LIKE)).unwrap();
+        let base = resolve(&m, "20p41g.matrix", 25, 5, &MatrixCliOverrides::default(), true, StatsMode::Default);
+        let corr = base.clone().with_complexity_adjust_correction(&m);
+        let f = corr.ca_k_factor.expect("factor");
+        assert!(f > 0.3 && f < 0.6, "factor {f}");
+        let (a, b) = (base.for_query(60_000, 300_000, 100), corr.for_query(60_000, 300_000, 100));
+        assert_eq!(a.kbp_gap.lambda, b.kbp_gap.lambda);
+        assert_eq!(a.eff.eff_searchsp, b.eff.eff_searchsp);
+        assert!((b.evalue(225) / a.evalue(225) - f).abs() < 1e-9);
+        assert!((b.bit_score(225) - a.bit_score(225) + f.log2()).abs() < 1e-9);
+        // The reap sees the same corrected statistics.
+        let r = corr.reap_stats_for_query(60_000, 300_000, 100).unwrap();
+        assert_eq!(r.evalue(225), b.evalue(225));
+        // Sentinel: nothing to correct.
+        let s = resolve(&m, "nosuch.matrix", 20, 5, &MatrixCliOverrides::default(), false, StatsMode::NcbiCompat)
+            .with_complexity_adjust_correction(&m);
+        assert!(s.ca_k_factor.is_none());
+    }
 
     #[test]
     fn baked_table_hit_wins() {
