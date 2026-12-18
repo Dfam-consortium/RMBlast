@@ -36,11 +36,20 @@ pub static COUNT_FINAL_GAPPED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 pub static COUNT_FINAL_HITS: AtomicU64 = AtomicU64::new(0);
 
-/// Diagnostic counter: times `improve_seed`'s minus branch produced a negative
-/// `max_offset` and fell back to the unimproved seed.  Expected to stay at 0 — it is
-/// only reachable at `score == 1` with the scan pinned to the array start.
+/// Diagnostic counter: times `improve_seed`'s minus branch produced a seed of -1
+/// (one before the first forward base = NCBI's sentinel after the reverse-complement
+/// context).  Only reachable at `score == 1` with the scan pinned to the array start.
 #[cfg(feature = "diagnostics")]
 pub static IMPROVE_SEED_NEGATIVE_OFFSET: AtomicU64 = AtomicU64::new(0);
+/// Diagnostic counter: traceback seeds that landed on the trailing sentinel
+/// (one past the last query or subject base); those HSPs are dropped.
+#[cfg(feature = "diagnostics")]
+pub static TB_SEED_ON_SENTINEL: AtomicU64 = AtomicU64::new(0);
+/// Diagnostic counter: of those, the ones whose left extension stepped over the
+/// sentinel with a gap and kept a non-empty alignment.  NCBI's coordinates for
+/// these are inconsistent, so they are dropped too; expected to stay at 0.
+#[cfg(feature = "diagnostics")]
+pub static TB_SEED_ON_SENTINEL_NONEMPTY: AtomicU64 = AtomicU64::new(0);
 
 use crate::blast::mblookup::{blast_mb_lookup_table_new, blast_mb_scan_subject, BlastMBLookupTable};
 use crate::blast::nalookup::{blast_na_lookup_table_new, choose_lut_width, BlastNaLookupTable};
@@ -379,7 +388,14 @@ pub fn resurrect_prelims(
 ///
 /// Searches the preliminary alignment region for the longest run of consecutive
 /// identical base pairs and uses the middle as the new anchor.
-/// Returns (new_q_seed, new_s_seed).
+/// Returns (new_q_seed, new_s_seed), in the coordinates of `query` / `subject`.
+///
+/// Like NCBI, the new seed can land ONE position outside the sequence when the
+/// longest identity run is a single base at the very end of the scanned region
+/// (`max_offset = index - score/2` with `index` the exclusive end, score 1):
+/// `len` on the plus strand, `-1` on the minus strand.  NCBI then extends from
+/// the sentinel byte there; the caller passes such a seed on unchanged and
+/// `gapped_extend_bidirectional` does the same (see there).  Hence `i64`.
 fn improve_seed(
     query: &[u8],
     subject: &[u8],
@@ -390,7 +406,7 @@ fn improve_seed(
     prelim_s_start: u32,
     prelim_s_end: u32,
     is_minus: bool,
-) -> (u32, u32) {
+) -> (i64, i64) {
     const HSP_MAX_IDENT_RUN: i32 = 10;
 
     let q_seed = q_seed as usize;
@@ -408,14 +424,14 @@ fn improve_seed(
         let (mut qf, mut sf) = (q_seed, s_seed);
         while qf < prelim_q_end && qf < query.len() && sf < subject.len() && query[qf] == subject[sf] {
             score += 1;
-            if score > HSP_MAX_IDENT_RUN { return (q_seed as u32, s_seed as u32); }
+            if score > HSP_MAX_IDENT_RUN { return (q_seed as i64, s_seed as i64); }
             qf += 1; sf += 1;
         }
         let (mut qb, mut sb) = (q_seed, s_seed);
         loop {
             if query[qb] != subject[sb] { break; }
             score += 1;
-            if score > HSP_MAX_IDENT_RUN { return (q_seed as u32, s_seed as u32); }
+            if score > HSP_MAX_IDENT_RUN { return (q_seed as i64, s_seed as i64); }
             if qb == 0 || sb == 0 { break; }
             qb -= 1; sb -= 1;
         }
@@ -451,7 +467,7 @@ fn improve_seed(
                 if score > hsp_max_ident_run {
                     let new_q_seed = qi - (hsp_max_ident_run / 2) as usize;
                     let new_s_seed = search_s_start + (new_q_seed - search_q_start);
-                    return (new_q_seed as u32, new_s_seed as u32);
+                    return (new_q_seed as i64, new_s_seed as i64);
                 }
             }
         }
@@ -462,9 +478,9 @@ fn improve_seed(
         }
         if max_score > 0 {
             let new_s_seed = search_s_start + (max_offset - search_q_start);
-            (max_offset as u32, new_s_seed as u32)
+            (max_offset as i64, new_s_seed as i64)
         } else {
-            (q_seed as u32, s_seed as u32)
+            (q_seed as i64, s_seed as i64)
         }
     } else {
         // Minus strand (context=1) early-return check: NCBI's original code runs the same
@@ -479,7 +495,7 @@ fn improve_seed(
         while qf < query.len() && sf < subject.len() && query[qf] == subject[sf] {
             score += 1;
             if score > HSP_MAX_IDENT_RUN {
-                return (q_seed as u32, s_seed as u32);
+                return (q_seed as i64, s_seed as i64);
             }
             qf += 1; sf += 1;
         }
@@ -488,7 +504,7 @@ fn improve_seed(
             if query[qb] != subject[sb] { break; }
             score += 1;
             if score > HSP_MAX_IDENT_RUN {
-                return (q_seed as u32, s_seed as u32);
+                return (q_seed as i64, s_seed as i64);
             }
             // NCBI's forward check stops only at hsp->query.end (= prelim_q_start
             // here); the subject is bounded by its buffer, whose sentinel never
@@ -535,7 +551,7 @@ fn improve_seed(
                     // qi is the lowest match in a long run; take midpoint upward.
                     let new_q_seed = qi + (hsp_max_ident_run / 2) as usize;
                     let new_s_seed = search_s_top - (search_q_top - new_q_seed);
-                    return (new_q_seed as u32, new_s_seed as u32);
+                    return (new_q_seed as i64, new_s_seed as i64);
                 }
             }
         }
@@ -554,19 +570,21 @@ fn improve_seed(
             max_offset = qi + (score / 2) as i64;
         }
         if max_score > 0 {
+            // max_offset (and new_s_seed) can be -1: score == 1 with the scan pinned to
+            // the array start.  In NCBI's reverse-complement context that position is
+            // the context's length, i.e. the sentinel after the last base, and NCBI
+            // seeds its traceback there.  The caller maps -1 to that same position
+            // (qa_len - 1 - (-1) = qa_len) and gapped_extend_bidirectional reads the
+            // sentinel exactly as NCBI does.  (Up to 3.2.0 this fell back to the old
+            // seed, which NCBI never does.)
             if max_offset < 0 {
-                // Only reachable at score == 1 with the scan pinned to the array start.
-                // NCBI's frame keeps this non-negative, so there is no faithful value to
-                // mirror; fall back to NCBI's no-improvement outcome rather than emit a
-                // wrapped seed (which is what the usize arithmetic used to return).
                 crate::diag_count!(IMPROVE_SEED_NEGATIVE_OFFSET);
-                return (q_seed as u32, s_seed as u32);
             }
             let delta = search_q_top as i64 - max_offset;
-            let new_s_seed = (search_s_top as i64 - delta).max(0);
-            (max_offset as u32, new_s_seed as u32)
+            let new_s_seed = search_s_top as i64 - delta;
+            (max_offset, new_s_seed)
         } else {
-            (q_seed as u32, s_seed as u32)
+            (q_seed as i64, s_seed as i64)
         }
     }
 }
@@ -1529,12 +1547,14 @@ fn traceback_phase(
                 phsp.q_seed, phsp.s_seed, new_q_seed, new_s_seed);
         }
 
+        // Seeds are in 0..=len here: improve_seed can return one past the last base
+        // (plus) or -1 (minus), both of which land on the trailing sentinel, as in NCBI.
         let (tq_seq, ts_seq, tq_seed, ts_seed) = if phsp.strand == Strand::Minus {
-            let tq = qa_len - 1 - new_q_seed;
-            let ts = sa_len - 1 - new_s_seed;
+            let tq = (qa_len as i64 - 1 - new_q_seed) as u32;
+            let ts = (sa_len as i64 - 1 - new_s_seed) as u32;
             (query_rc, subject_plus, tq, ts)
         } else {
-            (query, subject_plus, new_q_seed, new_s_seed)
+            (query, subject_plus, new_q_seed as u32, new_s_seed as u32)
         };
 
         crate::diag_count!(COUNT_FINAL_GAPPED);
@@ -2964,14 +2984,34 @@ fn gapped_extend_bidirectional(
     let qa = &query[1..query.len() - 1];
     let sa = &subject[1..subject.len() - 1];
 
+    // improve_seed can put the seed ONE past the last base (see there); NCBI then
+    // runs its left extension from the trailing sentinel, whose matrix row is
+    // INT4_MIN/2 in both implementations.  Slice the left half from the
+    // sentinel-bearing arrays so that case reads the same byte instead of
+    // indexing past `qa`/`sa` (the 3.2.0 "range end index len+1" panic).
+    let seed_on_sentinel = q_seed as usize >= qa.len() || s_seed as usize >= sa.len();
     let left_m = q_seed as usize + 1;
     let left_n = s_seed as usize + 1;
     let left = align_ex(
-        &qa[..left_m], &sa[..left_n],
+        &query[1..1 + left_m], &subject[1..1 + left_n],
         left_m, left_n,
         gap_open, gap_extend, xdrop, matrix,
         true, ws,
     );
+    if seed_on_sentinel {
+        crate::diag_count!(TB_SEED_ON_SENTINEL);
+        // NCBI skips the right extension here (found_end == FALSE) and sets
+        // query_stop = q_seed - 1, so the only HSP it can keep is the left half.
+        // An empty left half scores 0 and is dropped by the cutoff, which is
+        // what NCBI does (score 0, dropped, in the case that found this).
+        // A non-empty left half must step over the sentinel with a gap; NCBI's
+        // stop coordinate is then inconsistent with its own edit script, so
+        // there is no faithful value to copy: drop it too, and count it.
+        if left.a_len > 0 {
+            crate::diag_count!(TB_SEED_ON_SENTINEL_NONEMPTY);
+        }
+        return None;
+    }
     // NCBI keeps an empty left half (BLAST_GappedAlignmentWithTraceback: sl=0,
     // alignment starts at seed+1).  This happens when improve_seed snaps the
     // seed into an N-x-N identity run whose columns all score negatively —
@@ -3168,6 +3208,49 @@ mod tests {
             }
         }
         ScoreMatrix { scores, freqs: [0.0f64; 16], lambda: 0.0, name: "n_pen".to_string(), karlin: None }
+    }
+
+    // ── query-end seed (HANDOFF-query-end-panic-2026-12-18) ─────────────────
+    // NCBI's BlastGetStartForGappedAlignmentNucl sets the seed to
+    // `index - score/2` after its scan, with `index` the EXCLUSIVE end; when
+    // the best identity run is one base at the very end of the prelim HSP,
+    // the seed is one past it.  3.2.0 sliced `qa[..len+1]` and panicked.
+
+    #[test]
+    fn test_improve_seed_plus_lands_one_past_end() {
+        // Only the last base of the prelim region matches.
+        let q = dna_to_blastna_sentinels(&[b'A'; 40]);
+        let mut sd = vec![b'C'; 40];
+        sd[39] = b'A';
+        let s = dna_to_blastna_sentinels(&sd);
+        let (qa, sa) = (&q[1..q.len() - 1], &s[1..s.len() - 1]);
+        assert_eq!(improve_seed(qa, sa, 33, 33, 30, 40, 30, 40, false), (40, 40));
+    }
+
+    #[test]
+    fn test_improve_seed_minus_lands_one_before_start() {
+        // Mirror image: minus branch scans downward, only base 0 matches.
+        let q = dna_to_blastna_sentinels(&[b'A'; 40]);
+        let mut sd = vec![b'C'; 40];
+        sd[0] = b'A';
+        let s = dna_to_blastna_sentinels(&sd);
+        let (qa, sa) = (&q[1..q.len() - 1], &s[1..s.len() - 1]);
+        assert_eq!(improve_seed(qa, sa, 3, 3, 0, 10, 0, 10, true), (-1, -1));
+    }
+
+    #[test]
+    fn test_seed_on_sentinel_drops_hsp_without_panic() {
+        let seq = dna_to_blastna_sentinels(&[b'A'; 40]);
+        let matrix = blastn_1m3_matrix();
+        let mut ws = AlignWorkspace::new();
+        // query end, subject end, and both
+        for (qs, ss) in [(40u32, 20u32), (20, 40), (40, 40)] {
+            assert!(gapped_extend_bidirectional(&seq, &seq, qs, ss, 5, 2, 30, &matrix, &mut ws)
+                    .is_none(), "seed ({qs},{ss})");
+        }
+        // last real base is still an ordinary seed
+        assert!(gapped_extend_bidirectional(&seq, &seq, 39, 39, 5, 2, 30, &matrix, &mut ws)
+                .is_some());
     }
 
     #[test]
@@ -3536,7 +3619,7 @@ mod tests {
                 3201, 3201 + 20, 3629, 3629 + 20, false,
             );
             let result = gapped_extend_bidirectional(
-                &query, &subject, new_q, new_s,
+                &query, &subject, new_q as u32, new_s as u32,
                 gap_open, gap_extend, xdrop, &matrix, &mut ws,
             );
             let (_, q_start, q_end, s_start, s_end, _) =

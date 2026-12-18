@@ -1053,9 +1053,11 @@ fn diagnostics_report() {
     use std::sync::atomic::Ordering;
     if std::env::var_os("RMBLAST_DEBUG_COUNTERS").is_some() {
         eprintln!(
-            "REVERSE_BAND_AT_END={} IMPROVE_SEED_NEGATIVE_OFFSET={}",
+            "REVERSE_BAND_AT_END={} IMPROVE_SEED_NEGATIVE_OFFSET={} TB_SEED_ON_SENTINEL={} TB_SEED_ON_SENTINEL_NONEMPTY={}",
             rmblast_lib::search::gapped::REVERSE_BAND_AT_END.load(Ordering::Relaxed),
             rmblast_lib::search::engine::IMPROVE_SEED_NEGATIVE_OFFSET.load(Ordering::Relaxed),
+            rmblast_lib::search::engine::TB_SEED_ON_SENTINEL.load(Ordering::Relaxed),
+            rmblast_lib::search::engine::TB_SEED_ON_SENTINEL_NONEMPTY.load(Ordering::Relaxed),
         );
     }
     if std::env::var_os("RMBLAST_DP_STATS").is_some() {
