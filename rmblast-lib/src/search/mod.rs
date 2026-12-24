@@ -14,7 +14,7 @@ pub use ka_cutoff::{ungapped_cutoff, KaCutoffInfo};
 pub use engine::{
     apply_mask_level, sort_hit_list_order, sort_hit_list_order_by_oid, subject_oids,
     build_query_lookup, build_query_lookup_premask, mask_query_for_alignment,
-    search_query_vs_subject, search_with_query_lookup,
+    search_query_vs_subject, search_with_query_lookup, search_with_query_lookup_lazy,
     search_with_query_lookup_seeds, search_with_query_lookup_ungapped,
     search_phase2a, run_phase2b,
     QueryLookup, PrelimHsp, SeedRecord, UngappedHit,

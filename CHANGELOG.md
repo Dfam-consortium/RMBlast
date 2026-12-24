@@ -3,6 +3,41 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 3.3.0 - 2026-12-23
+Large databases load fast and stay small in memory, with an optional index;
+E-values follow complexity-adjusted scores; a query-end panic is fixed.
+Output is unchanged except for E-values and bit scores under
+`--complexity-adjust`.
+
+### Added
+- `rmblast-index DB` writes `DB.rmbi`, an index rmblastn memory-maps instead
+  of reading the FASTA or 2bit database: one 32 bp query against a 404 Mb
+  library (8 threads) starts in 0.4 s and uses 0.18 GB, where 3.2.0 took 3.9 s
+  and 2.4 GB. Results are identical with or without it. The index records the
+  database's size and modification time; a stale one is ignored with a
+  warning, a damaged one is an error
+- With `--complexity-adjust`, E-values and bit scores are computed for the
+  complexity-adjusted score (K multiplied by about 0.4 for the RepeatMasker
+  matrices; E-values about 2.5x lower). `--no-complexity-adjust-stats` keeps
+  the 3.2.0 statistics; never applied under `--ncbi-compat`
+
+### Changed
+- Databases are held compactly (2-bit bases plus a list of ambiguous
+  positions, about 0.25 byte per base; 3.2.0 kept about 5.7), and each subject
+  is unpacked only when a search reaches gapped alignment against it. A FASTA
+  database is read in parallel, and a 2bit one is repacked without decoding
+  it. For the library above, without an index:
+  0.7 s and 0.7 GB at 8 threads, 3.4 s at 1 (3.2.0: 9.3 s). Output is
+  unchanged
+
+### Fixed
+- A panic ("range end index N+1 out of range for slice of length N") when a
+  traceback seed landed one past the end of the query (seen with word size
+  7). rmblastn stopped there, and every later query in the file was lost.
+  The HSP is now dropped as NCBI drops it; output matches NCBI 2.17.1
+- Both `rmblastn` wrappers know `--no-complexity-adjust-stats` takes no
+  value; the verify wrapper does not pass it to NCBI
+
 ## 3.2.0 - 2026-12-13
 New output: identity fields, BPAF, and `-out FILE`. Every change is an
 addition; existing command lines give the same output.

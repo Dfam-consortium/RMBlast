@@ -55,7 +55,8 @@ use crate::blast::mblookup::{blast_mb_lookup_table_new, blast_mb_scan_subject, B
 use crate::blast::nalookup::{blast_na_lookup_table_new, choose_lut_width, BlastNaLookupTable};
 use crate::blast::nascan::blast_na_scan_subject;
 use crate::blast::types::BlastOffsetPair;
-use crate::seq::{prepare_subject_strands, PreparedSubject};
+use crate::seq::{prepare_subject_strands, PreparedSubject, SubjectViews};
+use std::sync::Arc;
 use crate::encoding::{revcomp_blastna, BLASTNA_COMPLEMENT};
 use crate::filter::dust::{dust_mask, dust_mask_ncbi_compat, DUST_LEVEL, DUST_LINKER, DUST_WINDOW};
 use crate::hits::{EditOp, EditScript, Hsp, Strand};
@@ -64,7 +65,7 @@ use crate::options::SearchParams;
 use crate::output::AlignResult;
 use crate::search::complexity_adjust::apply_complexity_adjust;
 use crate::search::gapped::{align_ex, extract_aligned, gapped_extend_score_only, AlignWorkspace, GapAlignResult};
-use crate::search::ungapped::{extend_ungapped, UngappedResult};
+use crate::search::ungapped::{extend_ungapped_at, PackedPlus, PackedRc, SubjAt, UngappedResult};
 use crate::stats::{blastna_to_iupac_aligned, compute_align_stats};
 
 /// A post-deduplication seed in FWD-normalized coordinates.
@@ -746,6 +747,58 @@ pub fn search_with_query_lookup(
                        chunk_offset, n_mask, prepared, &mut DiscardSeeds, &mut DiscardUngap)
 }
 
+/// Like [`search_with_query_lookup`], with the subject given as its packed
+/// NCBI2NA strand (`packed`: ceil(s_len/4) bytes followed by
+/// `PACKED_TAIL_PAD` zero bytes, i.e. `PreparedSubject::packed_plus[3..]`)
+/// and `make`, which builds its full arrays.  The scan and the ungapped
+/// extensions read the packed strand; `make` is called only when an ungapped
+/// hit goes on to gapped alignment, so most subjects of a short query against
+/// a large library are never unpacked, as in NCBI.  Results are identical to
+/// the eager call.
+#[allow(clippy::too_many_arguments)]
+pub fn search_with_query_lookup_lazy(
+    ql: &QueryLookup,
+    query: &[u8],
+    query_id: &str,
+    s_len: u32,
+    packed: &[u8],
+    subject_id: &str,
+    params: &SearchParams,
+    matrix: &ScoreMatrix,
+    chunk_offset: u32,
+    make: &dyn Fn() -> Arc<SubjectViews>,
+) -> Vec<AlignResult> {
+    let q_len = query.len().saturating_sub(2) as u32;
+    if q_len < params.word_size as u32 || s_len < params.word_size as u32 {
+        return Vec::new();
+    }
+    let masked_query_cow = ql.masked(query, params);
+    let masked_query: &[u8] = &masked_query_cow;
+    let pp = PackedPlus { packed, len: s_len as usize };
+    let subj = PackedSubject { plus: pp, rc: PackedRc(pp) };
+    let mut ungapped = Vec::new();
+    collect_ungapped_combined(
+        query, ql.query_rc(query), masked_query, q_len, &subj, packed, s_len,
+        ql.c1_start, ql.fwd_n, &ql.lookup, params, matrix, &mut DiscardSeeds, &mut ungapped,
+    );
+    if ungapped.is_empty() {
+        return Vec::new();
+    }
+    let v = make();
+    let mut results = run_gapped_phase(
+        query, ql.query_rc(query), query_id, &v.plus, subject_id,
+        q_len, s_len, ungapped, params, matrix, &mut DiscardUngap,
+        ql.lut_word_length(), &v.n_mask, &v.prepared,
+    );
+    if chunk_offset > 0 {
+        for r in &mut results {
+            r.hsp.q_start += chunk_offset;
+            r.hsp.q_end   += chunk_offset;
+        }
+    }
+    results
+}
+
 /// The body of the search_with_query_lookup family, generic over where
 /// seeds and ungapped hits go (discarded in production).
 #[allow(clippy::too_many_arguments)]
@@ -790,7 +843,8 @@ fn search_one_subject<S: SeedOut, U: UngapOut>(
     let mut ungapped = Vec::new();
     // Combined LUT: single scan of FWD subject, interleaved plus/minus hits.
     collect_ungapped_combined(
-        query, ql.query_rc(query), masked_query, q_len, subject_plus, &packed_plus[3..], subj_rc, s_len,
+        query, ql.query_rc(query), masked_query, q_len,
+        &EagerSubject { plus: subject_plus, rc: subj_rc }, &packed_plus[3..], s_len,
         ql.c1_start, ql.fwd_n, &ql.lookup, params, matrix, seed_out, &mut ungapped,
     );
     let mut results = run_gapped_phase(
@@ -1078,14 +1132,56 @@ impl ScanScratch {
 /// Because both contexts are returned in ascending FWD_s order, both can be deduped
 /// inline with separate diagonal maps — no collection+reversal pass needed for minus.
 #[allow(clippy::too_many_arguments)]
-fn collect_ungapped_combined<S: SeedOut>(
+/// How `collect_ungapped_combined` reads the subject: its byte arrays, or
+/// its packed strand ([`PackedSubject`]).  The packed form lets a subject be
+/// scanned and ungapped-extended without unpacking it, as NCBI does; its full
+/// arrays are built only if an ungapped hit goes on to gapped alignment.
+trait SubjSeqs {
+    type Plus: SubjAt + ?Sized;
+    type Rc: SubjAt + ?Sized;
+    /// Decoded plus strand, sentinel-wrapped.
+    fn plus(&self) -> &Self::Plus;
+    /// Its reverse complement, sentinel-wrapped.
+    fn rc(&self) -> &Self::Rc;
+}
+
+/// Arrays that already exist.
+struct EagerSubject<'a> {
+    plus: &'a [u8],
+    rc: &'a [u8],
+}
+
+impl SubjSeqs for EagerSubject<'_> {
+    type Plus = [u8];
+    type Rc = [u8];
+    #[inline(always)]
+    fn plus(&self) -> &[u8] { self.plus }
+    #[inline(always)]
+    fn rc(&self) -> &[u8] { self.rc }
+}
+
+/// Bases read straight from the packed strand.
+struct PackedSubject<'a> {
+    plus: PackedPlus<'a>,
+    rc: PackedRc<'a>,
+}
+
+impl<'a> SubjSeqs for PackedSubject<'a> {
+    type Plus = PackedPlus<'a>;
+    type Rc = PackedRc<'a>;
+    #[inline(always)]
+    fn plus(&self) -> &PackedPlus<'a> { &self.plus }
+    #[inline(always)]
+    fn rc(&self) -> &PackedRc<'a> { &self.rc }
+}
+
+fn collect_ungapped_combined<S: SeedOut, T: SubjSeqs>(
     query: &[u8],
     query_rc_full: &[u8],
     ext_query: &[u8],
     q_len: u32,
-    subject_plus: &[u8],
+    subj: &T,
     packed_fwd_subject: &[u8],
-    subj_rc: &[u8],
     s_len: u32,
     c1_start: u32,
     fwd_n: u32,
@@ -1095,7 +1191,7 @@ fn collect_ungapped_combined<S: SeedOut>(
     seed_out: &mut S,
     ungapped: &mut Vec<UngappedRecord>,
 ) {
-    let s_real = subject_plus.len().saturating_sub(2);
+    let s_real = s_len as usize;
     let lw    = lookup.lut_word_length() as i64;
 
     let end_range = s_real.saturating_sub(lw as usize) as i32;
@@ -1149,7 +1245,7 @@ fn collect_ungapped_combined<S: SeedOut>(
                         let si = s_fwd - ext_left - 1;
                         if qi < 0 || si < 0 { break; }
                         let qb = ext_query[1 + qi as usize];
-                        let sb = subject_plus[1 + si as usize];
+                        let sb = subj.plus().at(1 + si as usize);
                         if qb >= 4 || sb >= 4 || qb != sb { break; }
                         ext_left += 1;
                     }
@@ -1159,7 +1255,7 @@ fn collect_ungapped_combined<S: SeedOut>(
                         let si = s_fwd + lw + ext_right;
                         if qi >= q_real_len || si >= s_real_len { break; }
                         let qb = ext_query[1 + qi as usize];
-                        let sb = subject_plus[1 + si as usize];
+                        let sb = subj.plus().at(1 + si as usize);
                         if qb >= 4 || sb >= 4 || qb != sb { break; }
                         ext_right += 1;
                     }
@@ -1183,7 +1279,7 @@ fn collect_ungapped_combined<S: SeedOut>(
                 seed_out.push_seed(SeedRecord { q_off, s_off, strand: Strand::Plus });
                 crate::diag_count!(COUNT_SEEDS);
                 // NCBI: mask_at_hash=TRUE — unmasked query for ungapped extension scoring.
-                let raw_plus = extend_ungapped(query, subject_plus, q_off, s_off, matrix, params.xdrop_ungap, i32::MIN).unwrap();
+                let raw_plus = extend_ungapped_at(query, subj.plus(), q_off, s_off, matrix, params.xdrop_ungap, i32::MIN).unwrap();
                 let s_end_store = if raw_plus.score >= ungapped_cutoff { raw_plus.s_end } else { s_off + params.word_size as u32 };
                 diag_hash.insert(diag, s_end_store, s_off, 1 - params.word_size as i32);
                 if raw_plus.score < ungapped_cutoff { continue; }
@@ -1215,7 +1311,7 @@ fn collect_ungapped_combined<S: SeedOut>(
                         let si = s0 + lw + ext_right;
                         if qi >= q_real_len || si >= s_real_len { break; }
                         let qb = ext_query[1 + qi as usize];
-                        let sb = subj_rc[1 + si as usize];
+                        let sb = subj.rc().at(1 + si as usize);
                         if qb >= 4 || sb >= 4 || qb != sb { break; }
                         ext_right += 1;
                     }
@@ -1225,7 +1321,7 @@ fn collect_ungapped_combined<S: SeedOut>(
                         let si = s0 - ext_left - 1;
                         if qi < 0 || si < 0 { break; }
                         let qb = ext_query[1 + qi as usize];
-                        let sb = subj_rc[1 + si as usize];
+                        let sb = subj.rc().at(1 + si as usize);
                         if qb >= 4 || sb >= 4 || qb != sb { break; }
                         ext_left += 1;
                     }
@@ -1265,7 +1361,7 @@ fn collect_ungapped_combined<S: SeedOut>(
                 // adjacent regions, diverging from NCBI and dedup-suppressing real seeds (#36).
                 let qn = q_len - 1 - q_off;
                 let sn = s_len - 1 - s_off;
-                let raw_ncbi = extend_ungapped(query_rc_full, subject_plus, qn, sn, matrix, params.xdrop_ungap, i32::MIN).unwrap();
+                let raw_ncbi = extend_ungapped_at(query_rc_full, subj.plus(), qn, sn, matrix, params.xdrop_ungap, i32::MIN).unwrap();
                 // Map (RC_q, FWD_s) result back to (FWD_q, RC_s) for UngappedRecord storage.
                 let raw_minus = UngappedResult {
                     score:   raw_ncbi.score,
@@ -1824,7 +1920,8 @@ pub fn search_phase2a(
 
     let mut ungapped = Vec::new();
     collect_ungapped_combined(
-        query, ql.query_rc(query), masked_query, q_len, subject_plus, &packed_plus[3..], subj_rc, s_len,
+        query, ql.query_rc(query), masked_query, q_len,
+        &EagerSubject { plus: subject_plus, rc: subj_rc }, &packed_plus[3..], s_len,
         ql.c1_start, ql.fwd_n, &ql.lookup, params, matrix, &mut DiscardSeeds, &mut ungapped,
     );
 

@@ -343,6 +343,66 @@ impl TwoBitFile {
         Ok(mask)
     }
 
+    /// Record `idx` in compact form, straight from the 2bit bytes: each byte
+    /// translated from UCSC's T,C,A,G order to NCBI2NA, then the N-block
+    /// positions overwritten with the same random draws `decode_sequence`
+    /// makes, and the mask as runs.  Equal to packing `decode_sequence` and
+    /// `get_n_mask` (unit-tested), without the byte-per-base arrays.
+    pub(crate) fn compact(&self, idx: usize) -> crate::seq::store::CompactSeq {
+        /// UCSC 2bit byte -> NCBI2NA byte (T=0,C=1,A=2,G=3 -> A=0,C=1,G=2,T=3).
+        static UCSC_TO_NCBI2NA: [u8; 256] = {
+            let mut t = [0u8; 256];
+            let map = [3u8, 1, 0, 2];
+            let mut b = 0;
+            while b < 256 {
+                t[b] = (map[(b >> 6) & 3] << 6) | (map[(b >> 4) & 3] << 4)
+                    | (map[(b >> 2) & 3] << 2) | map[b & 3];
+                b += 1;
+            }
+            t
+        };
+        let (lay, n) = (self.layouts[idx], self.sequences[idx].dna_size);
+        let nbytes = (n as usize).div_ceil(4);
+        let mut packed: Vec<u8> = self.data[lay.dna_off..lay.dna_off + nbytes]
+            .iter().map(|&b| UCSC_TO_NCBI2NA[b as usize]).collect();
+        if n % 4 != 0 {
+            // unused low bits of the last byte are 0, as the packer leaves them
+            let keep = 2 * (n % 4);
+            let last = packed.last_mut().unwrap();
+            *last &= 0xFFu8 << (8 - keep);
+        }
+        let mut runs: Vec<(u32, u32, u8)> = Vec::new();
+        if lay.n_block_count > 0 {
+            let mut rng = NcbiRandom::new(n);
+            let mut blocks: Vec<(u32, u32)> = Vec::with_capacity(lay.n_block_count);
+            for bi in 0..lay.n_block_count {
+                let (s, e) = self.n_block(&lay, bi, n);
+                for pos in s..e {
+                    let b = rng.next_base();
+                    let (j, sh) = ((pos / 4) as usize, 6 - 2 * (pos % 4));
+                    packed[j] = (packed[j] & !(3 << sh)) | (b << sh);
+                }
+                if s < e { blocks.push((s, e)); }
+            }
+            // The mask is 14 on the union of the blocks: maximal runs of it.
+            blocks.sort_unstable();
+            for (s, e) in blocks {
+                match runs.last_mut() {
+                    Some((rs, rl, _)) if s <= *rs + *rl => *rl = (*rl).max(e - *rs),
+                    _ => runs.push((s, e - s, 14)),
+                }
+            }
+        }
+        crate::seq::store::CompactSeq {
+            name: self.sequences[idx].name.clone(),
+            defline: None,
+            len: n,
+            packed,
+            runs,
+            has_mask: lay.n_block_count > 0,
+        }
+    }
+
     fn decode_sequence(&self, idx: usize, start: u32, len: u32) -> Result<Vec<u8>, TwoBitError> {
         let (lay, dna_size) = (self.layouts[idx], self.sequences[idx].dna_size);
 
@@ -384,6 +444,22 @@ impl TwoBitFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// compact() == CompactSeq::from_decoded(decode, n_mask) for each record.
+    #[test]
+    fn compact_matches_decoded() {
+        use crate::seq::store::CompactSeq;
+        let recs = [("a", "ACGTNNNNACGTA"), ("b", "NNNN"), ("c", "ACG"), ("d", "TTTTNANNNGGGCCN"),
+                    ("e", ""), ("f", "NACGTACGTACGTACGTN")];
+        let f = TwoBitFile::from_bytes(twobit_bytes(&recs)).unwrap();
+        for (i, (name, _)) in recs.iter().enumerate() {
+            let want = CompactSeq::from_decoded(name.to_string(), None,
+                &f.get_full_sequence_blastna(name).unwrap(), &f.get_n_mask(name).unwrap());
+            let got = f.compact(i);
+            assert_eq!((got.len, &got.packed, &got.runs, got.has_mask),
+                       (want.len, &want.packed, &want.runs, want.has_mask), "{name}");
+        }
+    }
 
     /// Build a minimal valid 2bit byte stream for "ACGT" (4 bases, no N/mask blocks).
     fn make_test_twobit() -> Vec<u8> {

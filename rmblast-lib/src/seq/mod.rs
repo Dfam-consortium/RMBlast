@@ -1,10 +1,15 @@
 pub mod fasta;
 pub mod fasta_db;
 pub mod twobit;
+pub mod store;
+mod fasta_fast;
+pub mod index;
 
 pub use fasta::{FastaRecord, FastaReader};
 pub use fasta_db::FastaDb;
 pub use twobit::{SeqInfo, TwoBitFile};
+pub use store::{SubjectStore, SubjectViews};
+use store::{CompactSeq, StoreBuilder};
 
 use std::io::Read;
 use std::collections::HashMap;
@@ -140,36 +145,102 @@ impl SubjectBackend {
     }
 }
 
-/// Unified subject-database handle (FASTA or 2bit) with a **decoded-once cache**.
+/// Unified subject-database handle (FASTA or 2bit).
 ///
-/// The backend stores the raw/packed sequences; at open time every subject is
-/// decoded to BLASTNA (ambiguities resolved deterministically) and its n_mask is
-/// computed once, then stored as `Arc<[u8]>`.  `get_full_sequence_blastna` /
-/// `get_n_mask` hand out cheap `Arc` clones of the cached buffers instead of
-/// re-decoding per call.  This matters hugely for the many-queries × large-subject
-/// shape (e.g. TE-library query × genome DB), where the old per-call decode
-/// re-cloned + re-RNG'd the whole chromosome for every query (and, under
-/// `--mt-mode 1`, held one copy per worker).  The decode is deterministic
-/// (`NcbiRandom` seeded only by `dna_size`), so caching is bit-for-bit identical
-/// to re-decoding.
+/// Subjects are held in compact form ([`SubjectStore`]: 2-bit packed bases +
+/// ambiguity runs, about 0.25 byte per base, like NCBI's `.nsq`).  The arrays
+/// the engine works on are rebuilt per subject by [`SubjectDb::views`], bit
+/// for bit what earlier versions decoded at load.  When all subjects' views
+/// fit in [`VIEW_CACHE_BUDGET`] and subjects will be searched more than once
+/// ([`SubjectDb::enable_cache`]), they are cached on first use and shared by
+/// every query and chunk (the many-queries x large-subject shape, e.g. a TE
+/// library query file against one chromosome, re-derives nothing); otherwise
+/// each search rebuilds them and drops them when it is done with the subject,
+/// so memory stays near the compact size (e.g. one short query against a
+/// 400 Mb library: 2.3 GB in 3.2.0).
 pub struct SubjectDb {
-    backend: SubjectBackend,
+    store: SubjectStore,
     name_to_index: HashMap<String, usize>,
-    decoded: Vec<Arc<[u8]>>,
-    n_masks: Vec<Arc<[u8]>>,
-    /// Lazily-computed per-subject derived strands (RC + packed NCBI2NA), shared
-    /// across all queries/chunks searched against the same subject.  Same
-    /// share-instead-of-rederive rationale as `decoded`, one layer up: without it
-    /// the many-queries × large-subject shape re-reverse-complements and re-packs
-    /// the whole subject for every query.
-    prepared: Vec<OnceLock<Arc<PreparedSubject>>>,
+    /// Slots for cached views, when they fit the budget.
+    cache: Option<Vec<OnceLock<Arc<SubjectViews>>>>,
+    /// Whether the cache is in use yet: only once a subject will be searched
+    /// more than once ([`SubjectDb::enable_cache`]); one query against a
+    /// subject gains nothing from keeping its arrays.
+    cache_on: std::sync::atomic::AtomicBool,
 }
+
+/// Cache the per-subject views when all of them together are at most this
+/// size (estimated).  Above it they are rebuilt per search.
+pub const VIEW_CACHE_BUDGET: u64 = 1 << 30;
 
 impl SubjectDb {
     /// Open a database file, autodetecting format by extension then magic byte.
+    ///
+    /// If `<path>.rmbi` exists (see [`index`]) and matches the file, it is
+    /// memory-mapped instead of reading the file.
     pub fn open(path: &str) -> Result<Self> {
+        if let Some(store) = index::open_index(std::path::Path::new(path))? {
+            if !store.has_deflines {
+                Self::twobit_note();
+            }
+            return Ok(Self::from_store(store));
+        }
+        Ok(Self::from_store(Self::read_source(path)?))
+    }
+
+    /// Read a FASTA or 2bit file into the compact store.
+    pub(crate) fn read_source(path: &str) -> Result<SubjectStore> {
+        if Self::is_fasta(path) {
+            if let Some(store) = fasta_fast::read_fasta_store(std::path::Path::new(path)) {
+                return Ok(store);
+            }
+            // Fall through: the sequential reader accepts the same files and
+            // reports what is wrong with this one.
+        }
         let backend = Self::open_backend(path)?;
-        Self::from_backend(backend)
+        Self::store_from_backend(&backend)
+    }
+
+    /// Build the compact store from a backend, decoding subjects in parallel.
+    fn store_from_backend(backend: &SubjectBackend) -> Result<SubjectStore> {
+        use rayon::prelude::*;
+        let seqs = backend.sequences();
+        let compact: Vec<Result<CompactSeq>> = seqs
+            .par_iter()
+            .enumerate()
+            .map(|(i, si)| {
+                if let SubjectBackend::TwoBit(db) = backend {
+                    return Ok(db.compact(i));
+                }
+                let plus = backend.decode(&si.name)?;
+                let mask = backend.nmask(&si.name);
+                let defl = match backend {
+                    SubjectBackend::Fasta(db) => db.defline(&si.name).map(str::to_owned),
+                    SubjectBackend::TwoBit(_) => None,
+                };
+                Ok(CompactSeq::from_decoded(si.name.clone(), defl, &plus, &mask))
+            })
+            .collect();
+        let mut b = StoreBuilder::new(matches!(backend, SubjectBackend::Fasta(_)));
+        for c in compact {
+            b.push(c?);
+        }
+        Ok(b.finish())
+    }
+
+    /// Wrap a store (built from a source file or mapped from an index).
+    pub(crate) fn from_store(store: SubjectStore) -> Self {
+        let mut name_to_index = HashMap::with_capacity(store.len());
+        let mut est = 0u64;
+        for (i, si) in store.seqs.iter().enumerate() {
+            // every source rejects duplicate names when it is read
+            let dup = name_to_index.insert(si.name.clone(), i);
+            debug_assert!(dup.is_none(), "duplicate subject name '{}'", si.name);
+            est += SubjectViews::estimate_bytes(si.dna_size as u64, store.has_amb(i));
+        }
+        let cache = (est <= VIEW_CACHE_BUDGET)
+            .then(|| (0..store.len()).map(|_| OnceLock::new()).collect());
+        SubjectDb { store, name_to_index, cache, cache_on: std::sync::atomic::AtomicBool::new(false) }
     }
 
     fn open_backend(path: &str) -> Result<SubjectBackend> {
@@ -197,24 +268,12 @@ impl SubjectDb {
         }
     }
 
-    /// Decode every subject once and cache it (BLASTNA + n_mask) as `Arc<[u8]>`.
-    fn from_backend(backend: SubjectBackend) -> Result<Self> {
-        let n = backend.sequences().len();
-        let mut name_to_index = HashMap::with_capacity(n);
-        let mut decoded: Vec<Arc<[u8]>> = Vec::with_capacity(n);
-        let mut n_masks: Vec<Arc<[u8]>> = Vec::with_capacity(n);
-        // Collect names first so we don't hold a borrow of backend.sequences()
-        // across the decode calls.
-        let names: Vec<String> = backend.sequences().iter().map(|s| s.name.clone()).collect();
-        for (i, name) in names.iter().enumerate() {
-            // both backends reject duplicate names at load
-            let dup = name_to_index.insert(name.clone(), i);
-            debug_assert!(dup.is_none(), "duplicate subject name '{name}'");
-            decoded.push(Arc::from(backend.decode(name)?));
-            n_masks.push(Arc::from(backend.nmask(name)));
-        }
-        let prepared = (0..decoded.len()).map(|_| OnceLock::new()).collect();
-        Ok(SubjectDb { backend, name_to_index, decoded, n_masks, prepared })
+    /// The same choice `open_backend` makes, without opening anything.
+    fn is_fasta(path: &str) -> bool {
+        if Self::path_looks_like_fasta(path) { return true; }
+        if Self::path_looks_like_twobit(path) { return false; }
+        let mut b = [0u8; 1];
+        std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && b[0] == b'>'
     }
 
     fn path_looks_like_fasta(path: &str) -> bool {
@@ -231,61 +290,95 @@ impl SubjectDb {
     }
 
     fn open_twobit(path: &str) -> Result<SubjectBackend> {
-        eprintln!(
-            "Note: .2bit database — non-N IUB ambiguity codes (R/Y/K/M/W/S/B/D/H/V) \
-             are not preserved in the .2bit format and will be treated as N. \
-             For full IUB fidelity supply the database in FASTA format."
-        );
+        Self::twobit_note();
         let db = TwoBitFile::open(path)
             .map_err(|e| anyhow::anyhow!("opening 2bit database '{}': {}", path, e))?;
         Ok(SubjectBackend::TwoBit(db))
     }
 
+    fn twobit_note() {
+        eprintln!(
+            "Note: .2bit database — non-N IUB ambiguity codes (R/Y/K/M/W/S/B/D/H/V) \
+             are not preserved in the .2bit format and will be treated as N. \
+             For full IUB fidelity supply the database in FASTA format."
+        );
+    }
+
     /// Metadata for all sequences in the database.
     pub fn sequences(&self) -> &[SeqInfo] {
-        self.backend.sequences()
+        &self.store.seqs
     }
 
     /// A subject's full defline (everything after '>'); None for a 2bit
     /// database, which stores only names.
     pub fn defline(&self, name: &str) -> Option<&str> {
-        match &self.backend {
-            SubjectBackend::Fasta(db) => db.defline(name),
-            SubjectBackend::TwoBit(_) => None,
-        }
+        self.name_to_index.get(name).and_then(|&i| self.store.defline(i))
     }
 
-    /// Cheap `Arc` clone of the cached, already-decoded BLASTNA sequence
-    /// (sentinels included, ambiguities resolved).
+    fn index_of(&self, name: &str) -> Result<usize> {
+        self.name_to_index
+            .get(name)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("sequence '{}' not found in database", name))
+    }
+
+    /// Everything the engine needs for one subject: decoded plus strand
+    /// (sentinels included, ambiguities resolved), ambiguity mask, and the
+    /// derived strands.  Cached or rebuilt, per [`SubjectDb`].
+    pub fn views(&self, name: &str) -> Result<Arc<SubjectViews>> {
+        let i = self.index_of(name)?;
+        Ok(match self.active_cache() {
+            Some(c) => c[i].get_or_init(|| Arc::new(self.store.materialize(i))).clone(),
+            None => Arc::new(self.store.materialize(i)),
+        })
+    }
+
+    /// For a lazy search: the subject's length, with its packed strand as the
+    /// scanner reads it written to `buf` (see
+    /// `search::engine::search_with_query_lookup_lazy`).  Its full arrays come
+    /// from [`SubjectDb::views`], only if the scan needs them.
+    pub fn scan_packed(&self, name: &str, buf: &mut Vec<u8>) -> Result<u32> {
+        let i = self.index_of(name)?;
+        self.store.scan_bytes(i, buf);
+        Ok(self.store.recs[i].len)
+    }
+
+    /// Decoded BLASTNA sequence (sentinels included, ambiguities resolved).
+    /// Prefer [`SubjectDb::views`] when more than one array is needed.
     pub fn get_full_sequence_blastna(&self, name: &str) -> Result<Arc<[u8]>> {
-        match self.name_to_index.get(name) {
-            Some(&i) => Ok(self.decoded[i].clone()),
-            None => Err(anyhow::anyhow!("sequence '{}' not found in database", name)),
+        if self.active_cache().is_none() {
+            return Ok(Arc::from(self.store.plus(self.index_of(name)?)));
         }
+        Ok(self.views(name)?.plus.clone())
     }
 
-    /// Cheap `Arc` clone of the cached per-subject derived strands (reverse
-    /// complement + packed NCBI2NA for both strands), computed on first request.
+    /// Derived strands (reverse complement, packed NCBI2NA, alignment views).
     pub fn get_prepared(&self, name: &str) -> Result<Arc<PreparedSubject>> {
-        match self.name_to_index.get(name) {
-            Some(&i) => Ok(self.prepared[i]
-                .get_or_init(|| {
-                    Arc::new(prepare_subject_strands_shared(
-                        &self.decoded[i],
-                        Some(&self.decoded[i]),
-                        &self.n_masks[i],
-                    ))
-                })
-                .clone()),
-            None => Err(anyhow::anyhow!("sequence '{}' not found in database", name)),
-        }
+        Ok(self.views(name)?.prepared.clone())
     }
 
-    /// Cheap `Arc` clone of the cached ambiguity mask (empty if no ambiguity).
+    /// Ambiguity mask (empty if the subject has no ambiguity).
     pub fn get_n_mask(&self, name: &str) -> Arc<[u8]> {
-        match self.name_to_index.get(name) {
-            Some(&i) => self.n_masks[i].clone(),
-            None => Arc::from(Vec::new()),
+        let Ok(i) = self.index_of(name) else { return Arc::from(Vec::new()) };
+        if self.active_cache().is_none() {
+            return Arc::from(self.store.n_mask(i));
         }
+        self.views(name).map(|v| v.n_mask.clone()).unwrap_or_else(|_| Arc::from(Vec::new()))
+    }
+
+    /// Start caching per-subject views, if they fit [`VIEW_CACHE_BUDGET`]:
+    /// call it once subjects will be searched more than once (a second
+    /// query, a query searched in chunks, queries searched in parallel).
+    pub fn enable_cache(&self) {
+        self.cache_on.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether per-subject views are being cached.
+    pub fn caches_views(&self) -> bool {
+        self.active_cache().is_some()
+    }
+
+    fn active_cache(&self) -> Option<&Vec<OnceLock<Arc<SubjectViews>>>> {
+        if self.cache_on.load(std::sync::atomic::Ordering::Relaxed) { self.cache.as_ref() } else { None }
     }
 }

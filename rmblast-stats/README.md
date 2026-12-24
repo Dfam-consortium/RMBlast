@@ -81,6 +81,10 @@ let stats = RmStats::new_custom_matrix(
     None,                     // kbp_std; see note below
 );
 
+// With complexity-adjusted scores, rmblastn (outside --ncbi-compat) does not use
+// these values as is: rmblast-lib's KaContext::with_complexity_adjust_correction
+// scales the gapped K so the E-value describes the adjusted score (NCBI 2.17.1
+// does not).
 // Per HSP, using the FINAL score (i.e. after complexity adjustment):
 let evalue = stats.evalue(hsp.score);      // 1.0 when stats unavailable
 let bits   = stats.bit_score(hsp.score);   // 0.0 when stats unavailable

@@ -13,7 +13,8 @@ twobit format (currently without IUB support).  Finally, in this port E-value
 culling is off by default unless you pass the `--ncbi-compat` flag.
 
 The package also ships a `dustmasker` port that is a drop-in for the NCBI application
-of the same name, and wrapper scripts that support testing of this port with 
+of the same name, `rmblast-index`, which indexes a large FASTA or 2bit database so
+that it loads instantly (see "Large databases" below), and wrapper scripts that support testing of this port with 
 the current version of RepeatMasker (nucleotide tools only).  RepeatModeler can als
 be tested using the wrapper scripts, however, there is a dependency on blastx in
 the last classification step that this package does not provide. 
@@ -66,7 +67,7 @@ cargo build --release --features diagnostics
 
 ```
 rmblast-<version>/
-├── bin/{rmblastn,dustmasker}
+├── bin/{rmblastn,dustmasker,rmblast-index}
 ├── wrappers/{rmblastn,makeblastdb,blastdbcmd,blastdb_aliastool,dustmasker}
 ├── verify_wrappers/{...,README.md}
 ├── README.md
@@ -102,6 +103,7 @@ rmblastn --query genome.fa --db library.fa \
 |---|---|
 | `--db` | FASTA or UCSC `.2bit`, autodetected. Prefer FASTA. `.2bit` cannot store non-N IUB codes, so `faToTwoBit` folds them all to N and output diverges from NCBI on any sequence containing them. |
 | `--matrix` | Required. Resolved the way NCBI resolves it, including `$BLASTMAT/nt` (see below). |
+| `--complexity-adjust` | cross_match-style complexity-adjusted scores, as RepeatMasker uses. E-values and bit scores are then computed for the adjusted score: K is multiplied by a factor derived from the gapped and ungapped lambdas (about 0.4 for the RepeatMasker matrices; stderr reports it). NCBI 2.17.1 does not do this, so its E-values are about 2.5 times higher. `--no-complexity-adjust-stats` or `--ncbi-compat` gives NCBI's values. |
 | `--mask-level` | Defaults to `-1` (off), matching NCBI. RepeatMasker passes `80` explicitly; RepeatModeler does not pass it at all. |
 | `--min-raw-gapped-score` | A cutoff for the preliminary gapped stage, not a floor on the reported score. Traceback can score lower, and that lower score is what gets reported, as in NCBI. Post-filter if you need a hard floor. |
 | `--evalue` / `--ncbi-compat` | By default nothing is culled on E-value. NCBI 2.17.1 silently drops hits with E > 10 whenever the matrix is in its baked table, and `--ncbi-compat` reproduces that. Pass it for parity benchmarks. |
@@ -113,6 +115,42 @@ Tabular fields: `score`, `perc_sub`, `perc_query_gap`, `perc_db_gap`, `qseqid`,
 `qstart`, `qend`, `qlen`, `sstrand`, `sseqid`, `sstart`, `send`, `slen`, `kdiv`,
 `cpg_kdiv`, `transi`, `transv`, `cpg_sites`, `qseq`, `sseq`, `evalue`,
 `bitscore`, `pident`, `length`, `nident`, `mismatch`, `gaps`, `gapopen`, `btop`.
+
+### Large databases: `rmblast-index`
+
+rmblastn reads a FASTA or `.2bit` database itself, so every run pays to read
+it. That is nothing for a TE library of a few megabytes, but one short query
+against a 400 Mb library spends most of its time loading. For that case,
+build an index once:
+
+```sh
+rmblast-index library.fa        # writes library.fa.rmbi beside it
+```
+
+rmblastn then uses `library.fa.rmbi` whenever it exists. It memory-maps the
+file instead of reading `library.fa`, so the search starts at once, and
+searches running at the same time share one copy of it. Results are byte for
+byte the same with or without an index. The index holds what NCBI's `.nsq`
+holds (2 bits per base, with the ambiguity codes resolved exactly as
+makeblastdb resolves them, plus the list of ambiguous positions), and the
+names and deflines. It is about a third of the FASTA's size.
+
+The index records the database file's size and modification time. If the
+database changes, rmblastn warns, ignores the index and reads the file, until
+`rmblast-index` is run again. A damaged index is an error.
+
+Without an index, a database is held as compactly as an index would hold it
+(about 0.25 byte per base). Each subject is unpacked only when a search
+reaches gapped alignment against it, and it is cached only when it will be
+searched again and the whole database fits a 1 GB budget. For the Dfam 5.1
+curated library (404 Mb, 142,016 sequences), one 32 bp query on 8 threads:
+
+| | Wall time | Peak memory |
+|---|---|---|
+| 3.2.0 | 3.9 s | 2.4 GB |
+| this version, FASTA | 0.7 s | 0.7 GB |
+| this version, with `rmblast-index` | 0.4 s | 0.18 GB |
+| NCBI 2.17.1 (makeblastdb database) | 0.1 s | 0.13 GB |
 
 ### BPAF output
 
@@ -251,7 +289,10 @@ exceptions, and the places where the tools around it stop short of NCBI's:
   - NCBI's small lookup table (`eSmallNaLookupTable`) and its specialised
     megablast scanners: the port uses the standard table and the general
     scanner for every width. Results match on every comparison suite; the
-    `identity.matrix` seed difference above may come from here.
+    `identity.matrix` seed difference above may come from here. It does cost
+    speed: one short query against a large library spends most of its time in
+    the general scanner, about three times NCBI's single-thread time on the
+    Dfam library. Porting it is on the TODO list.
   - `AdjustSubjectRange`, which narrows the subject range NCBI extends over.
 - Not supported: `-searchsp` (the effective search space is always computed),
   gzip-compressed input, and these NCBI spellings, all refused with an error:
@@ -261,12 +302,14 @@ exceptions, and the places where the tools around it stop short of NCBI's:
   The same matrix under another name falls back to a startup ALP fit, whose
   lambda can differ by about 1%. When E-values or bit scores are computed,
   stderr says which source was used.
-- The whole database stays resident. NCBI streams database volumes; the port
-  loads and decodes all of it, and caches the reverse complement and packed
-  strands of every subject it touches at about 1.5 times that subject's size.
-  Both are negligible for a typical TE library of a megabyte or so, but they
-  grow with database size, so a genome-sized subject needs more memory here than
-  under NCBI.
+- The whole database stays resident, though compactly. NCBI streams database
+  volumes; the port holds all of it at about 0.25 byte per base (or maps a
+  `.rmbi` index), and unpacks a subject to about 6 bytes per base only while
+  gapped alignment runs against it. Those unpacked copies are kept for reuse
+  when the database is searched more than once and they fit 1 GB in total.
+  Peak memory therefore stays close to NCBI's for a large library, but a
+  genome-sized subject with hits still needs several times its length while it
+  is being aligned.
 - `dustmasker` covers part of the NCBI interface. It handles `-in`, `-out`,
   `-window`, `-level`, `-linker`, `-infmt fasta`, `-outfmt` of
   `interval`/`fasta`/`acclist`, and `-hard_masking`. Everything else, including
@@ -299,7 +342,7 @@ exceptions, and the places where the tools around it stop short of NCBI's:
 | Path | What it is |
 |---|---|
 | `rmblast-lib/` | The engine: lookup tables, extension, traceback, DUST, statistics |
-| `rmblastn/` | The `rmblastn` command-line front end |
+| `rmblastn/` | The `rmblastn` and `rmblast-index` command-line front ends |
 | `dustmasker/` | The `dustmasker` command-line front end |
 | `rmblast-stats/` | E-value and bit-score statistics, the vendored ALP sources, and the fitting tools that generated the baked tables |
 | `build-support/` | Shared build-script code: puts the git commit in `--version` |

@@ -44,11 +44,77 @@ pub fn extend_ungapped(
     x_dropoff: i32,
     min_score: i32,
 ) -> Option<UngappedResult> {
+    extend_ungapped_at(query, subject, q_off, s_off, matrix, x_dropoff, min_score)
+}
+
+/// A sentinel-wrapped subject read one base at a time: a byte array, or the
+/// packed strand itself ([`PackedPlus`]), so a subject can be scanned and
+/// extended without unpacking it (NCBI's `s_NuclUngappedExtend` also reads
+/// the packed subject).
+pub trait SubjAt {
+    /// Length including the two sentinels.
+    fn wrapped_len(&self) -> usize;
+    /// Byte `i` of the sentinel-wrapped sequence.
+    fn at(&self, i: usize) -> u8;
+}
+
+impl SubjAt for [u8] {
+    #[inline(always)]
+    fn wrapped_len(&self) -> usize { self.len() }
+    #[inline(always)]
+    fn at(&self, i: usize) -> u8 { self[i] }
+}
+
+/// The decoded plus strand of a subject, read from its NCBI2NA packing:
+/// sentinel (15) at 0 and `len + 1`, bases 0..=3 in between.
+#[derive(Clone, Copy)]
+pub struct PackedPlus<'a> {
+    /// ceil(len/4) bytes, first base in the high bits.
+    pub packed: &'a [u8],
+    pub len: usize,
+}
+
+impl SubjAt for PackedPlus<'_> {
+    #[inline(always)]
+    fn wrapped_len(&self) -> usize { self.len + 2 }
+    #[inline(always)]
+    fn at(&self, i: usize) -> u8 {
+        if i == 0 || i > self.len { return 15; }
+        let j = i - 1;
+        (self.packed[j >> 2] >> (6 - 2 * (j & 3))) & 3
+    }
+}
+
+/// The reverse complement of a [`PackedPlus`], with the same sentinels.
+#[derive(Clone, Copy)]
+pub struct PackedRc<'a>(pub PackedPlus<'a>);
+
+impl SubjAt for PackedRc<'_> {
+    #[inline(always)]
+    fn wrapped_len(&self) -> usize { self.0.len + 2 }
+    #[inline(always)]
+    fn at(&self, i: usize) -> u8 {
+        if i == 0 || i > self.0.len { return 15; }
+        3 - self.0.at(self.0.len + 1 - i)
+    }
+}
+
+/// [`extend_ungapped`] over any [`SubjAt`] subject.
+#[inline]
+pub fn extend_ungapped_at<S: SubjAt + ?Sized>(
+    query: &[u8],
+    subject: &S,
+    q_off: u32,
+    s_off: u32,
+    matrix: &ScoreMatrix,
+    x_dropoff: i32,
+    min_score: i32,
+) -> Option<UngappedResult> {
     // X is negative: threshold for breaking (break when sum < X).
     let x = -x_dropoff;
 
     let q_real_len = (query.len() - 1) as i64;
-    let s_real_len = (subject.len() - 1) as i64;
+    let s_real_len = (subject.wrapped_len() - 1) as i64;
     let q_off_i = q_off as i64;
     let s_off_i = s_off as i64;
 
@@ -66,7 +132,7 @@ pub fn extend_ungapped(
         loop {
             if q < 0 || s < 0 { break; }
             let qb = query[1 + q as usize];
-            let sb = subject[1 + s as usize];
+            let sb = subject.at(1 + s as usize);
             if qb == 15 || sb == 15 { break; }
             sum += matrix.score(qb, sb);
             if sum > 0 {
@@ -95,7 +161,7 @@ pub fn extend_ungapped(
         loop {
             if q >= q_real_len || s >= s_real_len { break; }
             let qb = query[1 + q as usize];
-            let sb = subject[1 + s as usize];
+            let sb = subject.at(1 + s as usize);
             if qb == 15 || sb == 15 { break; }
             sum += matrix.score(qb, sb);
             if sum > 0 {
@@ -123,6 +189,27 @@ pub fn extend_ungapped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_accessors_match_arrays() {
+        use crate::encoding::revcomp_blastna;
+        use crate::seq::store::pack_ncbi2na;
+        for len in 0..23usize {
+            let bases: Vec<u8> = (0..len).map(|i| ((i * 7 + 3) % 4) as u8).collect();
+            let mut plus = vec![15u8];
+            plus.extend_from_slice(&bases);
+            plus.push(15);
+            let rc = revcomp_blastna(&plus);
+            let mut packed = Vec::new();
+            pack_ncbi2na(&bases, &mut packed);
+            let pp = PackedPlus { packed: &packed, len };
+            assert_eq!(pp.wrapped_len(), plus.len());
+            for i in 0..plus.len() {
+                assert_eq!(pp.at(i), plus[i], "plus {len} {i}");
+                assert_eq!(PackedRc(pp).at(i), rc[i], "rc {len} {i}");
+            }
+        }
+    }
     use crate::encoding::encode_iupac;
     use crate::matrix::ScoreMatrix;
     use std::io::Cursor;

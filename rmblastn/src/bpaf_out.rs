@@ -247,8 +247,8 @@ fn divergence_hundredths(percent: f64) -> Option<u16> {
 /// Length and MD5 of a 2bit subject: its bases, with N where the 2bit file
 /// has an N block.
 fn twobit_digest(db: &SubjectDb, name: &str) -> Result<Digest> {
-    let seq = db.get_full_sequence_blastna(name)?;
-    let mask = db.get_n_mask(name);
+    let v = db.views(name)?;
+    let (seq, mask) = (&v.plus, &v.n_mask);
     let bases = &seq[1..seq.len() - 1]; // sentinels at both ends
     let mut h = SequenceMd5::new();
     let mut buf = Vec::with_capacity(1 << 16);

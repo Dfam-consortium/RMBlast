@@ -95,7 +95,7 @@ jobs:
           # inheriting the workspace version, or a build from a tree with
           # uncommitted changes ("-dirty", e.g. a Cargo.lock the build had to
           # update), fails here.
-          for prog in rmblastn dustmasker; do
+          for prog in rmblastn dustmasker rmblast-index; do
             OUT="$("${PKG}/bin/${prog}" -version)"
             echo "${OUT}"
             if [ "${OUT}" != "${prog} ${VERSION} (${COMMIT})" ]; then

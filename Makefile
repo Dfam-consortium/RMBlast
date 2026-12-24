@@ -24,7 +24,8 @@ BIN         = rmblastn
 # Additional binaries installed alongside rmblastn.  `dustmasker` is a drop-in
 # replacement for the NCBI application of the same name (FASTA in, text out);
 # installing it shadows NCBI's copy for anything that finds it on PATH first.
-EXTRA_BINS  = dustmasker
+# `rmblast-index` writes the memory-mappable .rmbi index of a database.
+EXTRA_BINS  = dustmasker rmblast-index
 # The wrapper scripts that ship, by name: a file dropped into wrappers/ or
 # verify_wrappers/ does not end up in a release by accident.
 WRAPPERS    = rmblastn makeblastdb blastdbcmd blastdb_aliastool dustmasker

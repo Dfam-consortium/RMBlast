@@ -168,7 +168,7 @@ i=0
 # --name-with-hyphens, which the binary would also do; -dust yes/no needs no
 # translation, the binary takes it.  tests/wrappers.sh checks this list
 # against `rmblastn --help`.
-RMBLASTN_FLAGS=" complexity-adjust ncbi-compat "
+RMBLASTN_FLAGS=" complexity-adjust ncbi-compat no-complexity-adjust-stats "
 
 while [ $i -lt ${#args[@]} ]; do
     arg="${args[$i]}"
@@ -258,7 +258,7 @@ fi
 # only its default number of subjects -- so every comparison used to end in
 # ERROR.  Each option goes back to NCBI's spelling (-word_size); --dust
 # true/false becomes yes/no; a matrix path becomes BLASTMAT=<dir> plus the
-# file name; --ncbi-compat (Rust only) is dropped; and -num_alignments is the
+# file name; --ncbi-compat and --no-complexity-adjust-stats (Rust only) are dropped; and -num_alignments is the
 # caller's, or 9999999 (RepeatMasker's own value for 2.x) when not given.
 ncbi_args=()
 ncbi_blastmat="$BLASTMAT"
@@ -279,7 +279,10 @@ while [ $k -lt ${#new_args[@]} ]; do
         if [[ -n "${BASH_REMATCH[2]}" ]]; then
             val="${BASH_REMATCH[3]}"; k=$((k+1))
         elif [[ "$RMBLASTN_FLAGS" == *" $name "* ]]; then
-            [ "$name" != ncbi-compat ] && ncbi_args+=("-${name//-/_}")
+            # Rust-only flags; NCBI would refuse them.  (no-complexity-adjust-stats
+            # has no effect here anyway: --ncbi-compat is always passed.)
+            case "$name" in ncbi-compat|no-complexity-adjust-stats) ;;
+                *) ncbi_args+=("-${name//-/_}") ;; esac
             k=$((k+1)); continue
         else
             val="${new_args[$((k+1))]}"; k=$((k+2))

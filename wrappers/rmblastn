@@ -124,7 +124,7 @@ i=0
 # --name-with-hyphens, which the binary would also do; -dust yes/no needs no
 # translation, the binary takes it.  tests/wrappers.sh checks this list
 # against `rmblastn --help`.
-RMBLASTN_FLAGS=" complexity-adjust ncbi-compat "
+RMBLASTN_FLAGS=" complexity-adjust ncbi-compat no-complexity-adjust-stats "
 
 while [ $i -lt ${#args[@]} ]; do
     arg="${args[$i]}"

@@ -20,7 +20,7 @@ use rmblast_lib::output::{
     outfmt_needs_stats, parse_outfmt, write_tabular, write_pairwise_program_header,
     write_pairwise_results, write_pairwise_footer, AlignResult, OutField,
 };
-use rmblast_lib::search::{apply_mask_level, sort_hit_list_order_by_oid, subject_oids, build_query_lookup, build_query_lookup_premask, mask_query_for_alignment, search_with_query_lookup, search_phase2a, run_phase2b, PrelimHsp};
+use rmblast_lib::search::{apply_mask_level, sort_hit_list_order_by_oid, subject_oids, build_query_lookup, build_query_lookup_premask, mask_query_for_alignment, search_with_query_lookup, search_with_query_lookup_lazy, search_phase2a, run_phase2b, PrelimHsp};
 use rmblast_lib::search::engine::{cull_prelims, resurrect_prelims, PrelimCullParams};
 use rmblast_lib::seq::{check_seq_len, FastaReader, FastaRecord, SubjectDb};
 
@@ -809,6 +809,9 @@ fn main() -> Result<()> {
             for qrec in query_reader {
                 let qrec = qrec.context("reading query FASTA")?;
                 n_queries += 1;
+                // From the second query on, every subject is searched again:
+                // cache its arrays (if the database is small enough).
+                if n_queries == 2 { db.enable_cache(); }
                 check_seq_len(&qrec.id, qrec.len()).map_err(anyhow::Error::msg)?;
                 let full_q_len = qrec.len() as u32;
                 let mut results = search_db_parallel(
@@ -874,6 +877,8 @@ fn main() -> Result<()> {
             // turns it into an error exit.
             type Job = (usize, Arc<FastaRecord>, std::thread::Result<Vec<AlignResult>>);
             let (tx, rx) = mpsc::channel::<Job>();
+            // Queries are searched in parallel against the same subjects.
+            db.enable_cache();
             #[cfg(feature = "diagnostics")]
             let panic_at = test_panic_at_query();
             let (subjects, oids, db, params, matrix, reap) =
@@ -1292,17 +1297,30 @@ fn search_db_parallel(
         let mut results: Vec<AlignResult> = subject_names
             .par_iter()
             .flat_map(|name| {
-                let seq = match db.get_full_sequence_blastna(name) {
-                    Ok(s) => s,
+                // Small database: its arrays are cached and shared by every
+                // query.  Large: scan and extend the packed strand, and build
+                // the full arrays only for a subject that reaches gapped
+                // alignment (dropped again when it is done).
+                if db.caches_views() {
+                    let v = match db.views(name) {
+                        Ok(v) => v,
+                        Err(e) => { eprintln!("warning: skipping {}: {}", name, e); return vec![]; }
+                    };
+                    let mut r = search_with_query_lookup(
+                        &chunk_lookup, query, query_id, &v.plus, name, params, matrix, 0, &v.n_mask,
+                        Some(&*v.prepared),
+                    );
+                    for h in &mut r { h.hsp.q_len = full_q_len_u32; }
+                    return r;
+                }
+                let mut packed = Vec::new();
+                let s_len = match db.scan_packed(name, &mut packed) {
+                    Ok(n) => n,
                     Err(e) => { eprintln!("warning: skipping {}: {}", name, e); return vec![]; }
                 };
-                let n_mask = db.get_n_mask(name);
-                // Shared per-subject RC/packed strands: computed once in the db
-                // cache and reused across every query searched against `name`.
-                let prep = db.get_prepared(name).ok();
-                let mut r = search_with_query_lookup(
-                    &chunk_lookup, query, query_id, &seq, name, params, matrix, 0, &n_mask,
-                    prep.as_deref(),
+                let make = || db.views(name).expect("subject listed by the db");
+                let mut r = search_with_query_lookup_lazy(
+                    &chunk_lookup, query, query_id, s_len, &packed, name, params, matrix, 0, &make,
                 );
                 for h in &mut r { h.hsp.q_len = full_q_len_u32; }
                 r
@@ -1322,7 +1340,8 @@ fn search_db_parallel(
         return results;
     }
 
-    // Multi-chunk path.
+    // Multi-chunk path: every subject is searched once per chunk.
+    db.enable_cache();
     // Phase 1+2a (per chunk, parallel over subjects) → cross-chunk merge (sequential).
     // accumulated_prelims[i] = global-coord prelim HSPs for subject_names[i].
     //
@@ -1360,12 +1379,11 @@ fn search_db_parallel(
         let chunk_prelims: Vec<Vec<PrelimHsp>> = subject_names
             .par_iter()
             .map(|name| {
-                let seq = match db.get_full_sequence_blastna(name) {
-                    Ok(s) => s,
+                let v = match db.views(name) {
+                    Ok(v) => v,
                     Err(e) => { eprintln!("warning: skipping {}: {}", name, e); return vec![]; }
                 };
-                let prep = db.get_prepared(name).ok();
-                search_phase2a(&chunk_lookup, &chunk, &masked_chunk, &seq, params, matrix, chunk_start as u32, prep.as_deref())
+                search_phase2a(&chunk_lookup, &chunk, &masked_chunk, &v.plus, params, matrix, chunk_start as u32, Some(&*v.prepared))
             })
             .collect();
 
@@ -1455,12 +1473,11 @@ fn search_db_parallel(
             .zip(per_subject.into_par_iter())
             .flat_map(|(name, prelims)| {
                 if prelims.is_empty() { return vec![]; }
-                let prep = match db.get_prepared(name) {
-                    Ok(p) => p,
+                let v = match db.views(name) {
+                    Ok(v) => v,
                     Err(e) => { eprintln!("warning: skipping {}: {}", name, e); return vec![]; }
                 };
-                let n_mask = db.get_n_mask(name);
-                let mut r = run_phase2b(query, query_rc, query_id, &prep, name, prelims, params, matrix, &n_mask);
+                let mut r = run_phase2b(query, query_rc, query_id, &v.prepared, name, prelims, params, matrix, &v.n_mask);
                 for h in &mut r { h.hsp.q_len = full_q_len_u32; }
                 r
             })
